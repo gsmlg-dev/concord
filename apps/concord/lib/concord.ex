@@ -2,8 +2,9 @@ defmodule Concord do
   @moduledoc """
   Public API for the Concord distributed key-value store.
 
-  Concord is a CP (Consistent + Partition-tolerant) distributed KV store
-  built on Viewstamped Replication.
+  Concord uses Viewstamped Replication for quorum-backed reads and writes
+  by default. The optional two-host mirror engine requires the deployment
+  to guarantee exclusive write admission while its peers are disconnected.
 
   ## Examples
 

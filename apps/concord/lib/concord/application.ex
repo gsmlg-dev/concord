@@ -40,10 +40,18 @@ defmodule Concord.Application do
         {TTL, []},
         {Dispatcher, []},
         {WatchHub, []},
-        {Engine.VSR.Supervisor, []}
+        replication_child()
       ]
     else
       []
+    end
+  end
+
+  defp replication_child do
+    case Engine.mirror_config() do
+      opts when is_list(opts) -> {Engine.Mirror, opts}
+      fallback when fallback in [nil, false] -> {Engine.VSR.Supervisor, []}
+      _invalid -> raise ArgumentError, "Concord mirror configuration must be a keyword list"
     end
   end
 

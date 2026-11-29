@@ -244,6 +244,45 @@ CONCORD_VSR_REPLICA_ID=n2@127.0.0.1 iex --name n2@127.0.0.1 --cookie concord -S 
 CONCORD_VSR_REPLICA_ID=n3@127.0.0.1 iex --name n3@127.0.0.1 --cookie concord -S mix
 ```
 
+### Two-host synchronous mirror
+
+For deployments that guarantee a single surviving writer on disconnection,
+two distributed Erlang nodes can share one ordered stream of transactions.
+Set the following on both hosts, using the other node's name for `:peer`.
+The group, initial primary, command version and Erlang cookie must agree.
+Each node needs its own durable metadata directory.
+
+```elixir
+config :concord, :mirror,
+  group: "storage-pair",
+  primary: :"store@host-a",
+  peer: :"store@host-b",
+  path: "/var/lib/concord/mirror",
+  command_version: 1,
+  assume_single_writer: true,
+  bootstrap: true
+```
+
+Bootstrap both empty stores together. Set `:bootstrap` to `false` for
+restarts. Ordinary Concord operations through either node are ordered
+by the current owner. While synchronized, a successful command
+is durable on both hosts. On loss of one host the eligible survivor can
+commit to its own journal. The returning process checks journal identity
+and history and synchronizes before it can take over. A restarted process
+alone cannot establish whether its disk is current. After a total outage,
+bring up both hosts together.
+
+`Concord.Engine.Mirror.routing_status/1` reports the owner, the local
+replica's eligibility, and the mirror state. Applications that reference
+external files can provide the replication callbacks in
+`Concord.Engine.Mirror` to include those files in the eligibility check.
+During a network partition the deployment must ensure that only one side
+accepts writes. Wrap background mutations in
+`Concord.Engine.Mirror.with_paired_writes/1` to require durable
+acknowledgements from both hosts. Apply the scope in each process performing
+those mutations, including spawned tasks. Journal storage grows with
+replicated operations. Provision disk space for the full command history.
+
 ## Performance
 
 Performance varies significantly depending on hardware, cluster size, and network topology. All accepted consistency names use the same VSR read path. Run `mix run benchmarks/run_benchmarks.exs` on your own hardware to get representative numbers.

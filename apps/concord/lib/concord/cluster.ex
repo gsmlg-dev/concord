@@ -1,6 +1,6 @@
 defmodule Concord.Cluster do
   @moduledoc """
-  Explicit Viewstamped Replication cluster API.
+  Explicit API for the configured replicated storage engine.
 
   `Concord` itself is cluster-backed. This module exists when call sites should
   state the replicated storage model directly.

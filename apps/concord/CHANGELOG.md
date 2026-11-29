@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.2.0] - 2026-11-30
+
+### Added
+
+- Add an opt-in synchronous two-host mirror for deployments with single-writer
+  admission. Both host names serve the public API. The surviving eligible host
+  can continue writes and synchronize the returning host from durable history.
+  Applications can verify associated files before a replica becomes eligible.
+
 ## [3.1.19] - 2026-11-27
 
 ### Fixed

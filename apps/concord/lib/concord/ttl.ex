@@ -10,6 +10,7 @@ defmodule Concord.TTL do
   require Logger
 
   alias Concord.Engine
+  alias Concord.Engine.Mirror
 
   defstruct [:cleanup_interval, :default_ttl, :timer_ref]
 
@@ -109,7 +110,7 @@ defmodule Concord.TTL do
 
   @impl true
   def handle_info(:cleanup, state) do
-    _result = perform_cleanup()
+    _result = perform_cleanup(:periodic)
 
     # Schedule next cleanup
     timer_ref = schedule_cleanup(state.cleanup_interval)
@@ -125,10 +126,10 @@ defmodule Concord.TTL do
 
   # Private functions
 
-  defp perform_cleanup do
+  defp perform_cleanup(trigger \\ :manual) do
     start_time = System.monotonic_time()
 
-    case Engine.command(:cleanup_expired, timeout: 10_000) do
+    case cleanup_command(trigger, Engine.default_module()) do
       {:ok, {:ok, deleted_count}} ->
         duration = System.monotonic_time() - start_time
         duration_ms = System.convert_time_unit(duration, :native, :millisecond)
@@ -167,6 +168,12 @@ defmodule Concord.TTL do
         {:error, reason}
     end
   end
+
+  defp cleanup_command(:periodic, Mirror),
+    do: Mirror.cleanup_periodically(timeout: 10_000)
+
+  defp cleanup_command(_trigger, engine),
+    do: engine.command(:cleanup_expired, timeout: 10_000)
 
   defp schedule_cleanup(interval_seconds) do
     Process.send_after(self(), :cleanup, interval_seconds * 1000)

@@ -2,8 +2,8 @@ defmodule Concord.Engine do
   @moduledoc """
   Storage engine boundary for Concord's public KV surface.
 
-  `Concord` uses `Concord.Engine.VSR` by default. Explicit APIs such as
-  `Concord.Local` pass a different engine per call.
+  `Concord` uses `Concord.Engine.VSR` unless two-host mirroring is configured.
+  Explicit APIs such as `Concord.Local` pass a different engine per call.
   """
 
   @type command :: term()
@@ -25,6 +25,7 @@ defmodule Concord.Engine do
   def module(:concord), do: Concord.Engine.VSR
   def module(:vsr), do: Concord.Engine.VSR
   def module(:viewstamped_replication), do: Concord.Engine.VSR
+  def module(:mirror), do: Concord.Engine.Mirror
   def module(:kv_local), do: Concord.Engine.Local
   def module(:local), do: Concord.Engine.Local
   def module(:ets_local), do: Concord.Engine.Local
@@ -59,7 +60,15 @@ defmodule Concord.Engine do
   @spec engine(keyword()) :: module()
   def engine(opts) do
     opts
-    |> Keyword.get(:engine, :vsr)
+    |> Keyword.get_lazy(:engine, &default_module/0)
     |> module()
   end
+
+  @doc false
+  def default_module do
+    if mirror_config(), do: Concord.Engine.Mirror, else: Concord.Engine.VSR
+  end
+
+  @doc false
+  def mirror_config, do: Application.get_env(:concord, :mirror)
 end
