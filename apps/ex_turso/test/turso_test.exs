@@ -364,6 +364,42 @@ defmodule TursoTest do
              Turso.query(db, "SELECT ? AS t, ? AS f", [true, false])
   end
 
+  test "temporal parameters bind as ISO8601 text like Exqlite", %{db: db} do
+    params = [
+      ~D[2026-12-02],
+      ~T[20:46:10.412464],
+      ~N[2026-12-02 20:46:10.412464],
+      ~U[2026-12-02 20:46:10.412464Z]
+    ]
+
+    assert {:ok, %Result{rows: [row]}} =
+             Turso.query(db, "SELECT ? AS d, ? AS t, ? AS n, ? AS u", params)
+
+    assert row == %{
+             "d" => "2026-12-02",
+             "t" => "20:46:10.412464",
+             "n" => "2026-12-02T20:46:10.412464",
+             "u" => "2026-12-02T20:46:10.412464"
+           }
+  end
+
+  test "untyped DateTime params compare correctly against stored timestamps", %{db: db} do
+    {:ok, _} = Turso.execute(db, "CREATE TABLE events (id INTEGER, at TEXT)")
+
+    {:ok, _} =
+      Turso.execute(db, "INSERT INTO events VALUES (?, ?)", [1, ~U[2026-12-01 00:00:00Z]])
+
+    assert {:ok, %Result{rows: [%{"id" => 1}]}} =
+             Turso.query(db, "SELECT id FROM events WHERE at < ?", [~U[2026-12-02 00:00:00Z]])
+  end
+
+  test "non-UTC DateTime params return :invalid_param", %{db: db} do
+    datetime = %{~U[2026-12-02 20:46:10Z] | time_zone: "Europe/London", zone_abbr: "GMT"}
+
+    assert {:error, %Turso.Error{code: :invalid_param}} =
+             Turso.query(db, "SELECT ?", [datetime])
+  end
+
   test "unsupported parameter types return :invalid_param instead of binding NULL", %{db: db} do
     for param <- [:some_atom, [1, 2], %{a: 1}, 36_893_488_147_419_103_232] do
       assert {:error, %Turso.Error{code: :invalid_param, message: message}} =
