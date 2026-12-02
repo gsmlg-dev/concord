@@ -419,4 +419,31 @@ defmodule Turso.EctoTursoTest do
       EctoRepo.query!("INSERT INTO named_checked_users (role) VALUES (?)", ["guest"])
     end
   end
+
+  test "joins compile on Ecto versions with QueryExpr or BooleanExpr join conditions" do
+    import Ecto.Query
+
+    EctoRepo.insert!(%EctoUser{id: 1, name: "Alice"})
+    EctoRepo.insert!(%EctoUser{id: 2, name: "Bob"})
+    EctoRepo.insert!(%EctoIdentity{kind: :user, local_user_id: 1, login: "alice"})
+
+    inner =
+      from(u in EctoUser,
+        join: i in EctoIdentity,
+        on: i.local_user_id == u.id and i.kind == ^:user,
+        select: {u.name, i.login}
+      )
+
+    assert EctoRepo.all(inner) == [{"Alice", "alice"}]
+
+    left =
+      from(u in EctoUser,
+        left_join: i in EctoIdentity,
+        on: i.local_user_id == u.id,
+        order_by: u.id,
+        select: {u.name, i.login}
+      )
+
+    assert EctoRepo.all(left) == [{"Alice", "alice"}, {"Bob", nil}]
+  end
 end
