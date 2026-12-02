@@ -23,12 +23,22 @@ defmodule Turso.Query do
 end
 
 defimpl DBConnection.Query, for: Turso.Query do
-  # We do not prepare statements server-side, so parse/describe are identities
-  # and encode/decode pass params and results through unchanged.
+  # We do not prepare statements server-side, so parse/describe are identities.
+  # encode/3 converts temporal structs the way Exqlite does, so
+  # untyped params (e.g. in fragments or upsert clauses) bind as ISO8601 text.
+  # Non-UTC DateTimes pass through and are rejected by the NIF as :invalid_param.
   def parse(query, _opts), do: query
   def describe(query, _opts), do: query
+  def encode(_query, params, _opts) when is_list(params), do: Enum.map(params, &convert/1)
   def encode(_query, params, _opts), do: params
   def decode(_query, result, _opts), do: result
+
+  defp convert(%Date{} = val), do: Date.to_iso8601(val)
+  defp convert(%Time{} = val), do: Time.to_iso8601(val)
+  defp convert(%NaiveDateTime{} = val), do: NaiveDateTime.to_iso8601(val)
+  defp convert(%DateTime{time_zone: "Etc/UTC"} = val), do: NaiveDateTime.to_iso8601(val)
+
+  defp convert(val), do: val
 end
 
 defimpl String.Chars, for: Turso.Query do
