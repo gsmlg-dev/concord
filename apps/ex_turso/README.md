@@ -142,6 +142,63 @@ The adapter supports regular `Ecto.Repo` schema/query operations and
 `ecto_sql` migrations using Turso's SQLite-compatible SQL dialect. Streaming
 and multi-result queries are not supported by the current native connection.
 
+### Named inline CHECK constraints
+
+Use `Ecto.Adapters.Turso.Migration.add_with_check/3` to declare a named CHECK
+when creating a table or adding a column. It supports Ecto SQL 3.14 and 3.15.
+Ecto SQL 3.15 validates the options passed to `Ecto.Migration.add/3` and raises
+for the adapter's historical `:check` option.
+
+```elixir
+defmodule MyApp.Repo.Migrations.CreateUsers do
+  use Ecto.Migration
+
+  alias Ecto.Adapters.Turso.Migration
+
+  def change do
+    create table(:users) do
+      Migration.add_with_check(:role, :string,
+        null: false,
+        check: [name: "users_role_check", expr: "role in ('admin', 'user')"]
+      )
+    end
+  end
+end
+```
+
+For an existing table, use the helper in an `alter` block with the original
+column options and an appropriate default for existing rows.
+
+```elixir
+alter table(:users) do
+  Migration.add_with_check(:role, :string,
+    null: false,
+    default: "user",
+    check: [name: "users_role_check", expr: "role in ('admin', 'user')"]
+  )
+end
+```
+
+Both forms are reversible in `change/0`. Rolling back table creation drops
+the table, and rolling back an added column drops that column and its inline
+CHECK while preserving the other columns and rows. Invalid inserts and
+updates raise a named CHECK violation, compatible with
+`Ecto.Changeset.check_constraint/3`.
+
+The `:check` value accepts a keyword list or map with `:name` and `:expr`.
+Names may be atoms or strings and are quoted as SQL identifiers. Expressions
+are non-empty SQL strings supplied by the migration author. The helper
+requires a repo using `Ecto.Adapters.Turso`.
+
+When upgrading historical create-table or add-column migrations, replace each
+`add(column, type, check: ..., ...)` call with
+`Migration.add_with_check(column, type, check: ..., ...)` and retain the same
+constraint name, expression, and column options. Existing applied migrations
+keep their stored schema. To change a CHECK on an existing column, use the
+table-rebuild helper below. Turso rejects standalone
+`create constraint(..., check: ...)` because its `ALTER TABLE ADD CONSTRAINT`
+operation is unsupported.
+
 ### Large CHECK expressions
 
 ExTurso 3.1.0 and later run native SQL execution on Rust blocking workers with

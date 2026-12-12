@@ -1,7 +1,11 @@
 if Code.ensure_loaded?(Ecto.Adapters.SQL) do
   defmodule Ecto.Adapters.Turso.Migration do
     @moduledoc """
-    Helpers for Turso schema changes that require rebuilding a table.
+    Helpers for Turso migrations.
+
+    `add_with_check/3` adds a column with a named inline CHECK constraint in
+    `create table(...)` and `alter table(...)` blocks, including with Ecto SQL
+    3.15.
 
     `rebuild_table!/3` performs the safe create-copy-drop-rename sequence on
     one checked-out connection. The caller must provide the complete target
@@ -22,6 +26,57 @@ if Code.ensure_loaded?(Ecto.Adapters.SQL) do
             recreate: [object_kind()],
             validate: (term() -> :ok | {:error, term()})
           ]
+
+    @doc """
+    Adds a column with a named inline CHECK constraint.
+
+    The required `:check` option accepts a keyword list or map with `:name`
+    and `:expr`. The name is an atom or string and is quoted as an SQL
+    identifier. The expression is a non-empty SQL string supplied by the
+    migration author. Other options are passed to the column definition.
+
+        alias Ecto.Adapters.Turso.Migration
+
+        create table(:users) do
+          Migration.add_with_check(:role, :string,
+            null: false,
+            check: [name: "users_role_check", expr: "role in ('admin', 'user')"]
+          )
+        end
+
+    Use the same helper inside `alter table(...)` when adding a column to an
+    existing table. Both forms support automatic rollback from `change/0`.
+    """
+    @spec add_with_check(atom(), atom() | tuple() | Ecto.Migration.Reference.t(), keyword()) ::
+            :ok
+    def add_with_check(column, type, opts) when is_atom(column) and is_list(opts) do
+      check = opts |> Keyword.fetch!(:check) |> named_check!()
+      opts = Keyword.put(opts, :check, check)
+      assert_repo!(Ecto.Migration.repo())
+
+      # Ecto 3.15 validates add/3 options before dispatching to the adapter.
+      # Queue its standard subcommand to retain normal migration reversal.
+      Ecto.Migration.Runner.subcommand({:add, column, type, opts})
+    end
+
+    defp named_check!(check) when is_list(check) do
+      check |> Map.new() |> named_check!()
+    end
+
+    defp named_check!(%{name: name, expr: expr})
+         when (is_atom(name) or is_binary(name)) and is_binary(expr) do
+      name = to_string(name)
+
+      if name == "" or String.contains?(name, <<0>>) or String.trim(expr) == "" do
+        raise ArgumentError, ":check requires a non-empty name and SQL expression"
+      end
+
+      %{name: quote_identifier(name), expr: expr}
+    end
+
+    defp named_check!(_check) do
+      raise ArgumentError, ":check must be a keyword list or map with :name and :expr"
+    end
 
     @doc """
     Atomically replaces a table using a complete target definition.

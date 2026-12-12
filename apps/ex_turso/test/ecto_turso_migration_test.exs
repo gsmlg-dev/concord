@@ -38,13 +38,127 @@ defmodule Turso.NullableRebuildMigration do
   end
 end
 
+defmodule Turso.CreateInlineCheckedUsersMigration do
+  use Ecto.Migration
+
+  alias Ecto.Adapters.Turso.Migration
+
+  def change do
+    create table(:inline_checked_users) do
+      Migration.add_with_check(:role, :string,
+        null: false,
+        check: [name: "users_role_check", expr: "role in ('admin', 'user')"]
+      )
+
+      Migration.add_with_check(:score, :integer,
+        check: %{name: ~s(users "score" check), expr: "score >= 0"}
+      )
+    end
+  end
+end
+
+defmodule Turso.AddInlineCheckedRoleMigration do
+  use Ecto.Migration
+
+  alias Ecto.Adapters.Turso.Migration
+
+  def change do
+    alter table(:inline_checked_users) do
+      Migration.add_with_check(:role, :string,
+        null: false,
+        default: "user",
+        check: %{name: :users_role_check, expr: "role in ('admin', 'user')"}
+      )
+    end
+  end
+end
+
 defmodule Turso.EctoTursoMigrationTest do
   use ExUnit.Case, async: false
 
   alias Ecto.Adapters.Turso.Migration
   alias Ecto.Adapters.SQL.Sandbox
   alias Ecto.Migration.Table
-  alias Turso.{MigrationRepo, MigrationSandboxRepo, NullableRebuildMigration}
+
+  alias Turso.{
+    AddInlineCheckedRoleMigration,
+    CreateInlineCheckedUsersMigration,
+    MigrationRepo,
+    MigrationSandboxRepo,
+    NullableRebuildMigration
+  }
+
+  @tag :tmp_dir
+  test "creates named inline checks through a reversible Ecto migration", %{tmp_dir: tmp_dir} do
+    repo = start_repo!(tmp_dir, "inline_create.db")
+    version = 20_261_212_000_127
+
+    assert :ok = Ecto.Migrator.up(repo, version, CreateInlineCheckedUsersMigration, log: false)
+
+    assert %{rows: [[sql]]} =
+             repo.query!("SELECT sql FROM sqlite_schema WHERE name = 'inline_checked_users'")
+
+    assert sql =~ ~S|CONSTRAINT "users_role_check" CHECK (role in ('admin', 'user'))|
+    assert sql =~ ~S|CONSTRAINT "users ""score"" check" CHECK (score >= 0)|
+
+    repo.query!("INSERT INTO inline_checked_users (role, score) VALUES ('admin', 1)")
+
+    error =
+      assert_raise Turso.Error, ~r/CHECK constraint failed: users_role_check/, fn ->
+        repo.query!("INSERT INTO inline_checked_users (role) VALUES ('guest')")
+      end
+
+    assert Ecto.Adapters.Turso.Connection.to_constraints(error, []) == [check: "users_role_check"]
+
+    assert_raise Turso.Error, ~r/CHECK constraint failed: users "score" check/, fn ->
+      repo.query!("UPDATE inline_checked_users SET score = -1")
+    end
+
+    assert :ok = Ecto.Migrator.down(repo, version, CreateInlineCheckedUsersMigration, log: false)
+
+    assert %{rows: []} =
+             repo.query!("SELECT name FROM sqlite_schema WHERE name = 'inline_checked_users'")
+  end
+
+  @tag :tmp_dir
+  test "adds a named inline check and rolls back without losing existing rows", %{
+    tmp_dir: tmp_dir
+  } do
+    repo = start_repo!(tmp_dir, "inline_alter.db")
+    repo.query!("CREATE TABLE inline_checked_users (id INTEGER PRIMARY KEY, name TEXT)")
+    repo.query!("INSERT INTO inline_checked_users VALUES (1, 'Alice')")
+    version = 20_261_212_000_128
+
+    assert :ok = Ecto.Migrator.up(repo, version, AddInlineCheckedRoleMigration, log: false)
+    assert %{rows: [[1, "Alice", "user"]]} = repo.query!("SELECT * FROM inline_checked_users")
+
+    assert_raise Turso.Error, ~r/CHECK constraint failed: users_role_check/, fn ->
+      repo.query!("UPDATE inline_checked_users SET role = 'guest'")
+    end
+
+    assert :ok = Ecto.Migrator.down(repo, version, AddInlineCheckedRoleMigration, log: false)
+    assert %{rows: [[1, "Alice"]]} = repo.query!("SELECT * FROM inline_checked_users")
+
+    assert :ok = Ecto.Migrator.up(repo, version, AddInlineCheckedRoleMigration, log: false)
+    assert %{rows: [[1, "Alice", "user"]]} = repo.query!("SELECT * FROM inline_checked_users")
+
+    assert_raise Turso.Error, ~r/CHECK constraint failed: users_role_check/, fn ->
+      repo.query!("INSERT INTO inline_checked_users (name, role) VALUES ('Bob', 'guest')")
+    end
+  end
+
+  test "rejects invalid inline check declarations before queuing a migration command" do
+    for check <- [
+          nil,
+          "role = 'user'",
+          %{name: "", expr: "role = 'user'"},
+          %{name: "role_check", expr: " "}
+        ] do
+      assert_raise ArgumentError, fn ->
+        Migration.add_with_check(:role, :string, check: check)
+      end
+    end
+  end
 
   @tag :tmp_dir
   test "runs from reversible Ecto up and down migrations", %{tmp_dir: tmp_dir} do
