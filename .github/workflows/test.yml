@@ -8,8 +8,25 @@ on:
 
 jobs:
   test:
+    name: ${{ matrix.suite }} (Ecto ${{ matrix.ecto }})
     runs-on: ubuntu-latest
-    
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suite: umbrella
+            ecto: '3.14.3'
+            ecto_sql: '3.14.0'
+            directory: .
+          - suite: ex_turso
+            ecto: '3.15.0'
+            ecto_sql: '3.15.0'
+            directory: apps/ex_turso
+    env:
+      MIX_ENV: test
+      ECTO_VERSION: ${{ matrix.ecto }}
+      ECTO_SQL_VERSION: ${{ matrix.ecto_sql }}
+
     steps:
       - name: Checkout code
         uses: actions/checkout@v5
@@ -33,15 +50,36 @@ jobs:
             deps
             _build
             apps/ex_turso/native/ex_turso/target
-          key: ${{ runner.os }}-mix-${{ hashFiles('**/mix.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-mix-
+          key: ${{ runner.os }}-test-${{ matrix.ecto }}-${{ matrix.ecto_sql }}-${{ hashFiles('mix.lock', 'apps/ex_turso/native/ex_turso/Cargo.lock') }}
 
-      - name: Install dependencies
+      - name: Install Hex and Rebar
         run: |
           mix local.hex --force
           mix local.rebar --force
-          mix deps.get
+        working-directory: ${{ matrix.directory }}
+
+      - name: Select Ecto versions in the adapter checkout
+        if: matrix.suite == 'ex_turso'
+        working-directory: apps/ex_turso
+        run: |
+          # Pin both packages only in this disposable checkout.
+          sed -i '/{:ecto_sql, /c\      {:ecto, "'"$ECTO_VERSION"'"}, {:ecto_sql, "'"$ECTO_SQL_VERSION"'", optional: true},' mix.exs
+          mix deps.unlock ecto ecto_sql
+
+      - name: Resolve dependencies
+        working-directory: ${{ matrix.directory }}
+        run: mix deps.get
+
+      - name: Verify the loaded Ecto versions
+        working-directory: apps/ex_turso
+        run: |
+          mix run -e '
+            for {app, key} <- [ecto: "ECTO_VERSION", ecto_sql: "ECTO_SQL_VERSION"] do
+              expected = System.fetch_env!(key)
+              ^expected = to_string(Application.spec(app, :vsn))
+            end
+          '
 
       - name: Run tests
+        working-directory: ${{ matrix.directory }}
         run: mix test --cover
