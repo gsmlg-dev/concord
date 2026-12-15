@@ -419,4 +419,59 @@ defmodule Turso.EctoTursoTest do
       EctoRepo.query!("INSERT INTO named_checked_users (role) VALUES (?)", ["guest"])
     end
   end
+
+  test "joins compile on Ecto versions with QueryExpr or BooleanExpr join conditions" do
+    EctoRepo.insert!(%EctoUser{id: 1, name: "Alice"})
+    EctoRepo.insert!(%EctoUser{id: 2, name: "Bob"})
+    EctoRepo.insert!(%EctoIdentity{kind: :user, local_user_id: 1, login: "alice"})
+
+    inner =
+      from(u in EctoUser,
+        join: i in EctoIdentity,
+        on: i.local_user_id == u.id and i.kind == ^:user,
+        select: {u.name, i.login}
+      )
+
+    assert EctoRepo.all(inner) == [{"Alice", "alice"}]
+
+    left =
+      from(u in EctoUser,
+        left_join: i in EctoIdentity,
+        on: i.local_user_id == u.id,
+        order_by: u.id,
+        select: {u.name, i.login}
+      )
+
+    assert EctoRepo.all(left) == [{"Alice", "alice"}, {"Bob", nil}]
+  end
+
+  test "update_all respects join conditions with and without bound parameters" do
+    EctoRepo.insert!(%EctoUser{id: 1, name: "Alice"})
+    EctoRepo.insert!(%EctoUser{id: 2, name: "Bob"})
+    EctoRepo.insert!(%EctoUser{id: 3, name: "Carol"})
+    EctoRepo.insert!(%EctoIdentity{local_user_id: 1, kind: :user})
+    EctoRepo.insert!(%EctoIdentity{local_user_id: 2, kind: :deleted})
+
+    names = from(u in EctoUser, order_by: u.id, select: u.name)
+
+    linked =
+      from(u in EctoUser,
+        join: i in EctoIdentity,
+        on: i.local_user_id == u.id,
+        update: [set: [name: "linked"]]
+      )
+
+    assert {2, nil} = EctoRepo.update_all(linked, [])
+    assert EctoRepo.all(names) == ["linked", "linked", "Carol"]
+
+    current =
+      from(u in EctoUser,
+        join: i in EctoIdentity,
+        on: i.local_user_id == u.id and i.kind == ^:user,
+        update: [set: [name: "current"]]
+      )
+
+    assert {1, nil} = EctoRepo.update_all(current, [])
+    assert EctoRepo.all(names) == ["current", "linked", "Carol"]
+  end
 end

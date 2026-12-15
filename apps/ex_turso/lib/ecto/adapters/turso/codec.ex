@@ -114,38 +114,16 @@ if Code.ensure_loaded?(Ecto.Type) do
     def time_encode(nil), do: {:ok, nil}
     def time_encode(%Time{} = value), do: {:ok, Time.to_iso8601(value)}
 
-    @text_datetime_format "%Y-%m-%d %H:%M:%S"
+    def utc_datetime_encode(nil, type) when type in [:iso8601, :text_datetime], do: {:ok, nil}
 
-    def utc_datetime_encode(nil, :iso8601), do: {:ok, nil}
-    def utc_datetime_encode(nil, :text_datetime), do: {:ok, nil}
-
-    def utc_datetime_encode(%DateTime{time_zone: "Etc/UTC"} = value, :iso8601) do
-      {:ok, DateTime.to_iso8601(value)}
+    def utc_datetime_encode(%DateTime{time_zone: "Etc/UTC"} = value, type) do
+      {:ok, Turso.Temporal.datetime(value, type)}
     end
 
-    def utc_datetime_encode(%{time_zone: "Etc/UTC"} = value, :text_datetime) do
-      {:ok, Calendar.strftime(value, @text_datetime_format)}
-    end
+    def naive_datetime_encode(nil, type) when type in [:iso8601, :text_datetime], do: {:ok, nil}
 
-    def utc_datetime_encode(%{time_zone: "Etc/UTC"}, type) do
-      raise ArgumentError,
-            "expected datetime type to be either `:iso8601` or `:text_datetime`, but received #{inspect(type)}"
-    end
-
-    def naive_datetime_encode(nil, :iso8601), do: {:ok, nil}
-    def naive_datetime_encode(nil, :text_datetime), do: {:ok, nil}
-
-    def naive_datetime_encode(value, :iso8601) do
-      {:ok, NaiveDateTime.to_iso8601(value)}
-    end
-
-    def naive_datetime_encode(value, :text_datetime) do
-      {:ok, Calendar.strftime(value, @text_datetime_format)}
-    end
-
-    def naive_datetime_encode(_value, type) do
-      raise ArgumentError,
-            "expected datetime type to be either `:iso8601` or `:text_datetime`, but received `#{inspect(type)}`"
+    def naive_datetime_encode(value, type) do
+      {:ok, Turso.Temporal.datetime(value, type)}
     end
   end
 end
