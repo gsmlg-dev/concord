@@ -143,8 +143,6 @@ if Code.ensure_loaded?(Ecto.Adapters.SQL) do
     ## Loaders
     ##
 
-    @default_datetime_type :iso8601
-
     @impl Ecto.Adapter
     def loaders(:boolean, type) do
       [&Codec.bool_decode/1, type]
@@ -277,26 +275,14 @@ if Code.ensure_loaded?(Ecto.Adapters.SQL) do
     end
 
     @impl Ecto.Adapter
-    def dumpers(:utc_datetime, type) do
-      dt_type = Application.get_env(:ex_turso, :datetime_type, @default_datetime_type)
+    def dumpers(primitive, type) when primitive in [:utc_datetime, :utc_datetime_usec] do
+      dt_type = Turso.Temporal.datetime_type()
       [type, &Codec.utc_datetime_encode(&1, dt_type)]
     end
 
     @impl Ecto.Adapter
-    def dumpers(:utc_datetime_usec, type) do
-      dt_type = Application.get_env(:ex_turso, :datetime_type, @default_datetime_type)
-      [type, &Codec.utc_datetime_encode(&1, dt_type)]
-    end
-
-    @impl Ecto.Adapter
-    def dumpers(:naive_datetime, type) do
-      dt_type = Application.get_env(:ex_turso, :datetime_type, @default_datetime_type)
-      [type, &Codec.naive_datetime_encode(&1, dt_type)]
-    end
-
-    @impl Ecto.Adapter
-    def dumpers(:naive_datetime_usec, type) do
-      dt_type = Application.get_env(:ex_turso, :datetime_type, @default_datetime_type)
+    def dumpers(primitive, type) when primitive in [:naive_datetime, :naive_datetime_usec] do
+      dt_type = Turso.Temporal.datetime_type()
       [type, &Codec.naive_datetime_encode(&1, dt_type)]
     end
 

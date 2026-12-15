@@ -364,7 +364,7 @@ defmodule TursoTest do
              Turso.query(db, "SELECT ? AS t, ? AS f", [true, false])
   end
 
-  test "temporal parameters bind as ISO8601 text like Exqlite", %{db: db} do
+  test "temporal parameters bind as ISO8601 text and preserve the UTC suffix", %{db: db} do
     params = [
       ~D[2026-12-02],
       ~T[20:46:10.412464],
@@ -379,7 +379,7 @@ defmodule TursoTest do
              "d" => "2026-12-02",
              "t" => "20:46:10.412464",
              "n" => "2026-12-02T20:46:10.412464",
-             "u" => "2026-12-02T20:46:10.412464"
+             "u" => "2026-12-02T20:46:10.412464Z"
            }
   end
 
