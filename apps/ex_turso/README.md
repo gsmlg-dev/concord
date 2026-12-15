@@ -106,6 +106,13 @@ Use `database: ":memory:"` for an in-memory database (one per pool connection).
 Always pass values as bound parameters (`?`) rather than interpolating them
 into the SQL string — statements are logged when a query errors.
 
+Bound `Date`, `Time`, `NaiveDateTime` and UTC `DateTime` parameters use the
+same text representation as Ecto schema fields, including in fragments and
+upserts. ISO 8601 is the default. UTC datetimes keep the trailing `Z`.
+Setting `config :ex_turso, :datetime_type, :text_datetime` formats both datetime
+types as `YYYY-MM-DD HH:MM:SS` at second precision. Convert non-UTC datetimes
+to UTC before binding them or the driver returns `:invalid_param`.
+
 ## Ecto
 
 `Turso` includes an optional SQL adapter for Ecto. Add `ecto_sql` in the
