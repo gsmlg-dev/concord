@@ -915,10 +915,11 @@ if Code.ensure_loaded?(Ecto.Adapters.SQL.Connection) do
             [join, " AS " | name]
         end)
 
+      # Ecto < 3.15 builds join `on` as a QueryExpr, Ecto >= 3.15 as a BooleanExpr.
       wheres =
-        for %JoinExpr{on: %QueryExpr{expr: value} = query_expr} <- joins,
+        for %JoinExpr{on: %{expr: value} = query_expr} <- joins,
             value != true,
-            do: query_expr |> Map.put(:__struct__, BooleanExpr) |> Map.put(:op, :and)
+            do: query_expr |> Map.put(:__struct__, BooleanExpr) |> Map.put_new(:op, :and)
 
       {[?\s, prefix, ?\s | froms], wheres}
     end
@@ -928,7 +929,8 @@ if Code.ensure_loaded?(Ecto.Adapters.SQL.Connection) do
     def join(%{joins: joins} = query, sources) do
       Enum.map(joins, fn
         %JoinExpr{
-          on: %QueryExpr{expr: expression},
+          # QueryExpr on Ecto < 3.15, BooleanExpr on Ecto >= 3.15
+          on: %{expr: expression},
           qual: qual,
           ix: ix,
           source: source
