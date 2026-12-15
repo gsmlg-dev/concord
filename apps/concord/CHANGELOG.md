@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.2.2] - 2026-12-15
+
+### Fixed
+
+- Preserve Turso JOIN conditions on Ecto 3.15 and 3.14 (#126). On 3.15,
+  joined reads could raise and joined `update_all` queries could modify
+  unmatched rows. Review affected writes if you used joined updates on 3.15.
+- Bind untyped date and time parameters in raw SQL, fragments and upserts
+  using the same formats as Ecto schema fields (#125). UTC datetimes retain
+  their `Z` suffix by default. The `:text_datetime` setting is also respected.
+
 ## [3.2.1] - 2026-12-12
 
 ### Fixed
