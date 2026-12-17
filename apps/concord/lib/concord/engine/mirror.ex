@@ -112,6 +112,17 @@ defmodule Concord.Engine.Mirror do
     end
   end
 
+  @doc """
+  Requests a physical checkpoint of the local replica at its current committed head.
+
+  Returns once scheduled. Inspect the local generation and base via checkpoint_status/0.
+  No peer is promoted and no MVCC history is retired by this call.
+  """
+  def checkpoint, do: Replica.call(node(), :checkpoint)
+
+  @doc "Returns the local storage counters without routing to the peer."
+  def checkpoint_status, do: Replica.call(node(), :checkpoint_status)
+
   @doc false
   def cleanup_periodically(opts), do: request(:cleanup_expired_if_mirrored, opts)
 
@@ -163,7 +174,9 @@ defmodule Concord.Engine.Mirror do
       raise ArgumentError, "invalid two-host mirror configuration"
     end
 
-    %{
+    options = checkpoint_options!(opts)
+
+    Map.merge(options, %{
       local: local,
       members: [primary, if(primary == local, do: peer, else: local)],
       peer: peer,
@@ -173,7 +186,39 @@ defmodule Concord.Engine.Mirror do
       bootstrap: bootstrap,
       command_version: command_version,
       replication_hook: replication_hook
+    })
+  end
+
+  defp checkpoint_options!(opts) do
+    defaults = %{
+      checkpoint: false,
+      checkpoint_ops: 4096,
+      checkpoint_bytes: 16 * 1_048_576,
+      checkpoint_interval_ms: 60_000,
+      checkpoint_max_bytes: 512 * 1_048_576,
+      wal_hard_bytes: 32 * 1_048_576,
+      journal_max_bytes: 32 * 1_048_576,
+      retain_revisions: 1024,
+      retention_batch_size: 256,
+      history_max_bytes: 32 * 1_048_576,
+      requests_max_bytes: :infinity
     }
+
+    options = Map.new(defaults, fn {key, default} -> {key, Keyword.get(opts, key, default)} end)
+
+    valid =
+      Enum.all?(options, fn
+        {:checkpoint, value} -> is_boolean(value)
+        {:retention_batch_size, value} -> value in 1..4096
+        {:requests_max_bytes, :infinity} -> true
+        {_key, value} -> is_integer(value) and value > 0
+      end)
+
+    unless valid and options.checkpoint_bytes + 8192 < options.wal_hard_bytes do
+      raise ArgumentError, "invalid Mirror checkpoint or retention limits"
+    end
+
+    options
   end
 
   defp valid_hook?(nil), do: true

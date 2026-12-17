@@ -24,7 +24,41 @@ defmodule Concord.Sync do
   """
 
   alias Concord.KV.Selector
-  alias Concord.Sync.{ChangeLog, Event, WatchHub}
+  alias Concord.Sync.{ChangeLog, Dispatcher, Event, WatchHub}
+
+  @type event_cursor :: %{epoch: binary(), revision: non_neg_integer()}
+
+  @doc """
+  Returns the position of the local Mirror event dispatcher.
+
+  Capture this cursor before taking a fresh application snapshot. Events
+  dispatched during snapshot construction may overlap the snapshot and can
+  be deduplicated by revision. The cursor identifies a local event stream,
+  independent of the MVCC history window and the current committed op.
+  """
+  @spec event_cursor() :: {:ok, event_cursor()} | {:error, :sync_unavailable}
+  defdelegate event_cursor(), to: Dispatcher
+
+  @doc """
+  Reads complete Mirror revisions after a local event cursor.
+
+  Use the returned cursor to poll again. A dispatcher or Mirror restart, or
+  installation of a peer snapshot, invalidates the old epoch. On
+  `:resync_required` or `{:compacted, floor}`, rebuild from a fresh snapshot.
+  A revision that cannot fit in the page returns `:revision_exceeds_limit`.
+  Increase `:limit` (1..10,000, default 1,000) or resync from a snapshot.
+  """
+  @spec checked_changes(event_cursor(), keyword()) ::
+          {:ok, [Event.t()], event_cursor()}
+          | {:error,
+             :invalid_cursor
+             | :sync_unavailable
+             | :resync_required
+             | :revision_exceeds_limit
+             | {:compacted, non_neg_integer()}}
+  def checked_changes(cursor, opts \\ []) do
+    Dispatcher.checked_changes(cursor, Keyword.get(opts, :limit, 1_000))
+  end
 
   @doc """
   Returns events in the revision range `[from, to]` (inclusive).

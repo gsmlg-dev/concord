@@ -90,6 +90,7 @@ defmodule Concord.StateMachine.Core.State do
           current_keys: :gb_trees.tree(),
           history_keys: :gb_trees.tree(),
           statistics: %{
+            optional(:retention) => map(),
             memory: non_neg_integer(),
             conflicts: :gb_trees.tree(),
             changes: map()
@@ -118,7 +119,7 @@ defmodule Concord.StateMachine.Core do
   alias Concord.Compression
   alias Concord.Index.Extractor
   alias Concord.KV.Record
-  alias Concord.StateMachine.Core.{Context, State}
+  alias Concord.StateMachine.Core.{Context, RetentionIndex, State}
   alias Concord.StateMachine.SnapshotValidator
   alias Concord.Txn.Result
 
@@ -146,12 +147,50 @@ defmodule Concord.StateMachine.Core do
         command = normalize_current_command(command)
 
         case ensure_current_representation(command, state) do
-          :ok -> finalize_apply(do_apply(context, command, state), state)
+          :ok -> apply_current(context, command, state)
           {:error, reason} -> {{:error, reason}, state}
         end
 
       {:error, :unsupported_command} ->
         {invalid_command_result(command), state}
+    end
+  end
+
+  # Mirror enables these derived indexes when it activates bounded history.
+  # Other engines and existing snapshots keep their original representation.
+  defp apply_current(context, command, %{statistics: %{retention: _}} = state) do
+    tracked? = Map.has_key?(state, :__concord_changes__)
+    working = Map.put_new(state, :__concord_changes__, %{})
+    {result, next} = finalize_apply(do_apply(context, command, working), working)
+    next = RetentionIndex.refresh(state, next, Map.keys(next.__concord_changes__))
+    next = remember_checked_projection(next, command)
+    {result, if(tracked?, do: next, else: Map.delete(next, :__concord_changes__))}
+  end
+
+  defp apply_current(context, command, state),
+    do: finalize_apply(do_apply(context, command, state), state)
+
+  # A protocol maintenance entry only changes the readable floor and its
+  # obsolete rows. It never increments the user revision or command count.
+  @doc false
+  def compact_history(%State{} = state, floor, limit)
+      when is_integer(floor) and floor >= state.compact_revision and
+             (floor < state.revision or floor == 0) and limit in 1..4096 do
+    state = RetentionIndex.attach(%{state | compact_revision: floor})
+    prune_history(state, limit, [])
+  end
+
+  defp prune_history(state, 0, removed), do: {state, Enum.reverse(removed)}
+
+  defp prune_history(state, limit, removed) do
+    case RetentionIndex.next(state) do
+      :none ->
+        {state, Enum.reverse(removed)}
+
+      {key, revision} = row ->
+        change = {:history, row}
+        next = RetentionIndex.refresh(state, delete_history(state, key, revision), [change])
+        prune_history(next, limit - 1, [change | removed])
     end
   end
 
@@ -1055,6 +1094,24 @@ defmodule Concord.StateMachine.Core do
      state |> rebuild_listing_indexes() |> rebuild_indexes_deterministic() |> rebuild_statistics()}
   end
 
+  # Only for Mirror's incrementally maintained current representation. The
+  # first write checks every key. finalize_statistics then checks changed keys.
+  # Pin the immutable roots, never a persisted flag or hash. A replacement,
+  # bulk command, lease, or conflict takes the ordinary validation path.
+  defp remember_checked_projection(state, command) do
+    index = state.statistics.retention
+
+    next =
+      if incremental_command?(command) and map_size(state.leases) == 0 and
+           :gb_trees.is_empty(state.statistics.conflicts) do
+        Map.put(index, :checked_projection, {state.store, state.current})
+      else
+        Map.delete(index, :checked_projection)
+      end
+
+    %{state | statistics: %{state.statistics | retention: next}}
+  end
+
   defp ensure_current_representation({:drop_index, name}, state) do
     if name in legacy_indexes(state),
       do: :ok,
@@ -1067,6 +1124,17 @@ defmodule Concord.StateMachine.Core do
       indexes -> {:error, {:legacy_indexes_require_migration, indexes}}
     end
   end
+
+  defp ensure_current_representation(_command, %{
+         representation: :current,
+         store: store,
+         current: current,
+         leases: leases,
+         indexes: indexes,
+         statistics: %{retention: %{checked_projection: {store, current}}, conflicts: {0, nil}}
+       })
+       when map_size(leases) == 0 and map_size(indexes) == 0,
+       do: :ok
 
   defp ensure_current_representation(_command, state) do
     case legacy_indexes(state) do
@@ -2817,6 +2885,14 @@ defmodule Concord.StateMachine.Core do
 
     minimum_revision = max(0, state.revision - @idempotency_retention_revisions)
 
+    if Map.has_key?(state.statistics, :retention) do
+      RetentionIndex.cache_request(state, key, entry, minimum_revision, @idempotency_cache_size)
+    else
+      cache_unindexed_request(state, key, entry, minimum_revision)
+    end
+  end
+
+  defp cache_unindexed_request(state, key, entry, minimum_revision) do
     requests =
       state.requests
       |> Enum.reject(fn {_key, cached} -> cached.revision < minimum_revision end)

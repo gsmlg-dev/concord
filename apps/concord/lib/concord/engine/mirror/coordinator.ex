@@ -4,12 +4,11 @@ defmodule Concord.Engine.Mirror.Coordinator do
   use GenServer
 
   alias Concord.Deadline
-  alias Concord.Engine.Mirror.Replica
+  alias Concord.Engine.Mirror.{Lineage, Rejoin, Replica}
   alias ViewstampedReplication.LogEntry
 
   @interval 200
   @background_timeout 2_000
-  @catchup_batch 16
 
   def start_link(config), do: GenServer.start_link(__MODULE__, config, name: __MODULE__)
 
@@ -62,6 +61,13 @@ defmodule Concord.Engine.Mirror.Coordinator do
             state
           end
 
+        {:ok, %{remote: nil, leader: leader} = route} ->
+          Rejoin.release({state.config.local, route.local}, deadline)
+
+          if leader == state.config.local,
+            do: maintain_history(state, route, deadline),
+            else: state
+
         _unavailable ->
           state
       end
@@ -108,7 +114,8 @@ defmodule Concord.Engine.Mirror.Coordinator do
     with {:ok, route} <- route(state.config, deadline),
          :ok <- local_leader(route, state.config),
          %{local: %{armed: true, head: head}, remote: %{armed: true, head: head}} <- route,
-         :error <- local(state.config, :prepared, deadline) do
+         :error <- local(state.config, :prepared, deadline),
+         true <- local(state.config, :cleanup_due?, deadline) do
       {reply, state} = write(state, route, {:command, :cleanup_expired, :paired}, deadline)
       {:reply, reply, state}
     else
@@ -158,7 +165,10 @@ defmodule Concord.Engine.Mirror.Coordinator do
     with {:ok, local} <- local(config, :info, deadline) do
       case Replica.call(config.peer, :info, Deadline.remaining(deadline)) do
         {:ok, remote} ->
-          with :ok <- verify_prefix(config, local, remote, deadline) do
+          with true <-
+                 Lineage.compatible?(local, remote) or
+                   {:error, :mirror_checkpoint_version_mismatch},
+               :ok <- verify_prefix(config, local, remote, deadline) do
             {:ok, %{local: local, remote: remote, leader: choose_leader(config, local, remote)}}
           end
 
@@ -181,6 +191,16 @@ defmodule Concord.Engine.Mirror.Coordinator do
     {remote_index, _, _} = remote.head
 
     cond do
+      Lineage.rolled_back?(remote[:lineage], local.head) or
+          Lineage.rolled_back?(local[:lineage], remote.head) ->
+        {:error, :mirror_peer_rollback}
+
+      local_index < Map.get(remote, :base, 0) ->
+        verify_ancestor(remote, local)
+
+      remote_index < Map.get(local, :base, 0) ->
+        verify_ancestor(local, remote)
+
       local_index < remote_index ->
         verify_cursor(remote(config, remote, {:cursor, local_index}, deadline), local.head)
 
@@ -196,6 +216,12 @@ defmodule Concord.Engine.Mirror.Coordinator do
   end
 
   defp verify_prefix(_config, _local, _remote, _deadline), do: {:error, :mirror_identity_mismatch}
+
+  defp verify_ancestor(source, target) do
+    if Lineage.active?(target[:lineage]) and Lineage.proves?(source[:lineage], target.head),
+      do: :ok,
+      else: {:error, :mirror_unproven_history}
+  end
 
   defp verify_cursor(cursor, cursor), do: :ok
   defp verify_cursor({:error, _reason} = error, _expected), do: error
@@ -222,12 +248,14 @@ defmodule Concord.Engine.Mirror.Coordinator do
   defp latest_leader(_route), do: {:error, :cluster_not_ready}
 
   defp status(config, route, deadline) do
-    with {:ok, {:ok, storage}} <- local(config, {:query, :stats}, deadline) do
+    with {:ok, {:ok, storage}} <- local(config, {:query, :stats}, deadline),
+         %{} = checkpoint <- local(config, :checkpoint_status, deadline) do
       {:ok,
        Map.merge(routing_status(config, route), %{
          engine: :mirror,
          command_version: config.command_version,
-         wal_version: 2,
+         wal_version: checkpoint.wal_version,
+         checkpoint: checkpoint.checkpoint,
          storage: storage,
          cluster: %{
            status: if(route.leader, do: :normal, else: :recovering),
@@ -298,22 +326,50 @@ defmodule Concord.Engine.Mirror.Coordinator do
   defp maintain_pair(state, route, deadline) do
     {_, _, previous_leader} = route.local.head
 
+    # Replace a stranded incoming paired prepare through the ordinary owner
+    # entry path. Its originating owner has no matching prepare or commit.
+    orphan? = not route.local.pending? and route.remote[:paired_origin] == state.config.local
+
     cond do
-      previous_leader != state.config.local ->
+      previous_leader != state.config.local or orphan? ->
         {_result, state} = write(state, route, :owner, deadline)
         state
 
-      route.local.armed and route.remote.armed ->
+      route.local[:pending?] || route.remote[:pending?] ->
         state
+
+      Rejoin.negotiate(state.config, route, deadline) != :ok ->
+        state
+
+      route.local.armed and route.remote.armed ->
+        maintain_history(state, route, deadline)
 
       true ->
         maybe_arm(state, route, deadline)
     end
   end
 
+  defp maintain_history(state, route, deadline) do
+    {_index, _digest, owner} = route.local.head
+
+    with true <- route.local.armed and owner == state.config.local,
+         true <- Lineage.active?(route.local[:lineage]),
+         true <- is_nil(route.remote) or Lineage.paired?(route),
+         false <- route.local.pending?,
+         {:mirror_compact, _, _, _, _} = op <- local(state.config, :maintenance, deadline) do
+      {_reply, next} = write(state, route, {:maintenance, op}, deadline)
+      next
+    else
+      _ -> state
+    end
+  end
+
   defp maybe_arm(state, route, deadline) do
     config = state.config
-    stamp = {route.remote.session, route.local.artifact_epoch, state.dirty}
+
+    stamp =
+      {route.local.session, route.remote.session, route.local.head, route.local.artifact_epoch,
+       route.remote.artifact_epoch, state.dirty}
 
     cond do
       is_nil(config.replication_hook) or state.recovered == stamp ->
@@ -351,16 +407,8 @@ defmodule Concord.Engine.Mirror.Coordinator do
   defp catch_up_leader(%{remote: nil} = route, _config, _deadline), do: {:ok, route}
 
   defp catch_up_leader(route, config, deadline) do
-    {local_index, _, _} = route.local.head
-    {remote_index, _, _} = route.remote.head
-
-    if local_index < remote_index do
-      with :ok <-
-             transfer(local_index, remote_index, fn index ->
-               with {:ok, entry} <- remote(config, route.remote, {:fetch, index}, deadline) do
-                 local(config, {:install, entry}, deadline)
-               end
-             end) do
+    if elem(route.local.head, 0) < elem(route.remote.head, 0) do
+      with :ok <- Rejoin.sync({config.peer, route.remote}, {config.local, route.local}, deadline) do
         route(config, deadline)
       end
     else
@@ -369,23 +417,7 @@ defmodule Concord.Engine.Mirror.Coordinator do
   end
 
   defp push_suffix(config, route, deadline) do
-    {local_index, _, _} = route.local.head
-    {remote_index, _, _} = route.remote.head
-
-    transfer(remote_index, local_index, fn index ->
-      with {:ok, entry} <- local(config, {route.local.session, {:fetch, index}}, deadline) do
-        remote(config, route.remote, {:install, entry}, deadline)
-      end
-    end)
-  end
-
-  defp transfer(from, to, action) do
-    Enum.reduce_while((from + 1)..min(to, from + @catchup_batch)//1, :ok, fn index, :ok ->
-      case action.(index) do
-        :ok -> {:cont, :ok}
-        error -> {:halt, error}
-      end
-    end)
+    Rejoin.sync({config.local, route.local}, {config.peer, route.remote}, deadline)
   end
 
   defp resolve_prepared(state, route, deadline) do
@@ -447,7 +479,8 @@ defmodule Concord.Engine.Mirror.Coordinator do
 
     with :ok <- replicate(config, route, entry, deadline),
          {:ok, _reply} = result <- local(config, {:finish, entry, true}, deadline),
-         :ok <- remote(config, route.remote, {:finalize, entry}, deadline) do
+         :ok <- remote(config, route.remote, {:finalize, entry}, deadline),
+         :ok <- Rejoin.committed(config, route, entry, deadline) do
       {result, state}
     else
       {:error, {:mirror_artifacts_unavailable, _reason}} = error ->
@@ -466,7 +499,13 @@ defmodule Concord.Engine.Mirror.Coordinator do
 
     case replicate(config, route, entry, deadline) do
       :ok ->
-        {local(config, {:finish, entry, true}, deadline), state}
+        result =
+          with {:ok, _} = reply <- local(config, {:finish, entry, true}, deadline),
+               :ok <- Rejoin.committed(config, route, entry, deadline) do
+            reply
+          end
+
+        {result, state}
 
       :degraded when route.local.armed ->
         case quarantine_lagging_peer(config, route.remote, deadline) do
@@ -492,8 +531,15 @@ defmodule Concord.Engine.Mirror.Coordinator do
     end
   end
 
-  defp replicate(config, %{local: %{head: head}, remote: %{head: head} = remote}, entry, deadline) do
-    remote(config, remote, {:accept, entry}, deadline)
+  defp replicate(
+         config,
+         %{local: %{head: head}, remote: %{head: head} = remote} = route,
+         entry,
+         deadline
+       ) do
+    with :ok <- Rejoin.track(config, route, entry, deadline) do
+      remote(config, remote, {:accept, entry}, deadline)
+    end
   end
 
   defp replicate(_config, _route, _entry, _deadline), do: :degraded
@@ -503,6 +549,8 @@ defmodule Concord.Engine.Mirror.Coordinator do
 
   defp quarantine_lagging_peer(_config, _peer, _deadline), do: :ok
 
+  defp write_ready?(%{local: %{lineage: %{phase: :ready}}}, _mode), do: false
+  defp write_ready?(%{remote: %{lineage: %{phase: :ready}}}, _mode), do: false
   defp write_ready?(%{local: %{armed: true}}, :available), do: true
   defp write_ready?(%{local: %{head: head}, remote: %{head: head}}, :available), do: true
 

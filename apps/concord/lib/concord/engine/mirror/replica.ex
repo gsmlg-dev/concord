@@ -4,10 +4,11 @@ defmodule Concord.Engine.Mirror.Replica do
   use GenServer
 
   alias Concord.{CommandEnvelope, CommandSchema, Compression, StateMachine}
-  alias Concord.Engine.Mirror.Journal
+  alias Concord.Engine.Mirror.{Checkpoint, Journal, Lineage, Retention, Transfer}
   alias Concord.StateMachine.Core
   alias Concord.StateMachine.Core.Context
   alias Concord.StateMachine.Observer
+  alias Concord.Sync.Dispatcher
   alias ViewstampedReplication.LogEntry
 
   def start_link(config), do: GenServer.start_link(__MODULE__, config, name: __MODULE__)
@@ -32,25 +33,91 @@ defmodule Concord.Engine.Mirror.Replica do
   end
 
   defp start_replica(config, journal) do
-    machine =
-      Enum.reduce(1..journal.committed//1, Core.init(), fn index, machine ->
-        {:ok, entry} = Journal.fetch(journal, index)
-        evaluate(entry, machine).machine
-      end)
+    with {:ok, initial} <- restore(journal.snapshot),
+         seed = if(config.checkpoint, do: Retention.attach(initial), else: initial),
+         {:ok, machine} <- replay(journal, seed),
+         :ok <- validate_pending(journal, machine),
+         :ok <- Transfer.discard_staging(config) do
+      StateMachine.materialize(machine)
+      :ok = Dispatcher.reset(machine.revision)
 
-    StateMachine.materialize(machine)
+      state = %{
+        config: config,
+        journal: %{journal | snapshot: nil},
+        machine: machine,
+        session: :crypto.strong_rand_bytes(16),
+        armed: false,
+        paired_head: nil,
+        artifact_epoch: 0,
+        transfer: nil,
+        checkpoint_job: nil,
+        checkpoint_started: nil,
+        checkpoint_error: nil,
+        checkpoint_after: nil
+      }
 
-    {:ok,
-     %{
-       config: config,
-       journal: journal,
-       machine: machine,
-       session: :crypto.strong_rand_bytes(16),
-       armed: false,
-       paired_head: nil,
-       artifact_epoch: 0
-     }}
+      Checkpoint.schedule(config)
+      {:ok, Checkpoint.maybe_start(state)}
+    else
+      {:error, reason} -> {:stop, reason}
+    end
   end
+
+  defp restore(nil), do: {:ok, Core.init()}
+  defp restore(%{state_machine: core}), do: Core.restore(core)
+
+  defp replay(journal, initial) do
+    first = journal.log.base_op_number + 1
+
+    Enum.reduce_while(first..journal.committed//1, {:ok, initial}, fn index, {:ok, machine} ->
+      with {:ok, entry} <- Journal.fetch(journal, index),
+           :ok <- validate_maintenance(entry, machine) do
+        {:cont, {:ok, evaluate(entry, machine).machine}}
+      else
+        _ -> {:halt, {:error, {:mirror_invalid_replay, index}}}
+      end
+    end)
+  end
+
+  @doc false
+  def install_checkpoint(state, payload, new_lineage) do
+    with :ok <- Journal.validate_install(state.journal, payload, new_lineage),
+         {:ok, machine} <- restore(payload),
+         true <-
+           machine.revision >= state.machine.revision and
+             machine.compact_revision >= state.machine.compact_revision,
+         {:ok, journal} <- Journal.install(state.journal, payload, new_lineage) do
+      machine = Retention.attach(machine)
+      StateMachine.materialize(machine)
+      :ok = Dispatcher.reset(machine.revision)
+
+      {:ok,
+       %{
+         state
+         | machine: machine,
+           journal: journal,
+           session: :crypto.strong_rand_bytes(16),
+           armed: false,
+           paired_head: nil,
+           artifact_epoch: state.artifact_epoch + 1,
+           checkpoint_error: nil,
+           checkpoint_after: nil
+       }}
+    else
+      false -> {:error, :mirror_revision_regression}
+      error -> error
+    end
+  end
+
+  @impl true
+  def handle_info(:checkpoint_timer, state) do
+    Checkpoint.schedule(state.config)
+    {:noreply, Checkpoint.tick(state)}
+  end
+
+  def handle_info({:checkpoint_chunk, ref}, state), do: Checkpoint.advance(state, ref)
+  def handle_info({:transfer_timeout, ref}, state), do: Transfer.expire(ref, state)
+  def handle_info(_message, state), do: {:noreply, state}
 
   @impl true
   def handle_call(message, {pid, _tag}, state) do
@@ -71,6 +138,23 @@ defmodule Concord.Engine.Mirror.Replica do
     |> Map.replace(:log, [])
   end
 
+  defp handle_local(:checkpoint, state), do: Checkpoint.request(state)
+  defp handle_local(:checkpoint_status, state), do: {:reply, Checkpoint.status(state), state}
+
+  defp handle_local(:maintenance, state) do
+    plan =
+      if Lineage.active?(state.journal.lineage),
+        do: Retention.plan(state.machine, state.config),
+        else: :idle
+
+    {:reply, plan, state}
+  end
+
+  defp handle_local(:cleanup_due?, state) do
+    due = not state.config.checkpoint or Retention.cleanup_due?(state.machine, now())
+    {:reply, due, state}
+  end
+
   defp handle_local({:query, query}, state) do
     result = Core.query(query, state.machine, %{timestamp_ms: now()})
     {:reply, {:ok, result}, state}
@@ -78,12 +162,16 @@ defmodule Concord.Engine.Mirror.Replica do
 
   defp handle_local({:prepare, head, operation}, state) do
     with true <- Journal.head(state.journal) == head,
-         :ok <- validate_operation(operation, state.config.command_version) do
-      entry = build_entry(state, operation)
+         :ok <- validate_operation(operation, state.config.command_version),
+         entry = build_entry(state, operation),
+         :ok <- Journal.validate_next(state.journal, entry),
+         :ok <- validate_maintenance(entry, state.machine) do
       pending = evaluate(entry, state.machine)
       publications = publications(state.config.replication_hook, pending, state.machine)
 
-      with :ok <- hook(state, :before_commit, publications, state.config.local),
+      with :ok <- admit(state, pending),
+           :ok <- Journal.reserve(state.journal, entry),
+           :ok <- hook(state, :before_commit, publications, state.config.local),
            {:ok, journal} <- Journal.prepare(state.journal, entry) do
         {:reply, {:ok, entry, publications != []}, %{state | journal: journal}}
       else
@@ -96,7 +184,11 @@ defmodule Concord.Engine.Mirror.Replica do
   end
 
   defp handle_local({:finish, %LogEntry{} = entry, paired?}, state),
-    do: finish(state, entry, paired?)
+    do:
+      if(Journal.prepared(state.journal) == {:ok, entry},
+        do: finish(state, entry, paired?),
+        else: {:reply, {:error, :mirror_prepared_conflict}, state}
+      )
 
   defp handle_local(:prepared, state) do
     pending =
@@ -134,8 +226,21 @@ defmodule Concord.Engine.Mirror.Replica do
         paired_head: state.paired_head,
         artifact_epoch: state.artifact_epoch,
         identity: state.journal.identity
-      }}, state}
+      }
+      |> Map.merge(Lineage.info(state))}, state}
   end
+
+  defp handle_peer({session, :checkpoint}, %{session: session} = state),
+    do: Checkpoint.request(state)
+
+  defp handle_peer({session, {:lineage, action}}, %{session: session} = state),
+    do: Lineage.handle(action, state)
+
+  defp handle_peer({session, {:transfer, {:begin, _} = action}}, %{session: session} = state),
+    do: Transfer.handle(action, Checkpoint.cancel(state))
+
+  defp handle_peer({session, {:transfer, action}}, %{session: session} = state),
+    do: Transfer.handle(action, state)
 
   defp handle_peer({session, {:cursor, index}}, %{session: session} = state),
     do: {:reply, Journal.cursor(state.journal, index), state}
@@ -161,7 +266,7 @@ defmodule Concord.Engine.Mirror.Replica do
     do: install(state, entry, :recover)
 
   defp handle_peer({session, {:arm, head}}, %{session: session} = state) do
-    if Journal.head(state.journal) == head do
+    if is_nil(state.transfer) and Journal.head(state.journal) == head do
       {:reply, :ok, %{state | armed: true, paired_head: head}}
     else
       {:reply, {:error, :mirror_head_changed}, state}
@@ -178,6 +283,9 @@ defmodule Concord.Engine.Mirror.Replica do
 
   defp handle_peer(_message, state), do: {:reply, {:error, :mirror_stale_session}, state}
 
+  defp build_entry(state, {:maintenance, op}),
+    do: Journal.maintenance_entry(state.journal, state.config.local, op)
+
   defp build_entry(state, :owner),
     do: Journal.owner_entry(state.journal, state.config.local, now())
 
@@ -185,6 +293,7 @@ defmodule Concord.Engine.Mirror.Replica do
     do: Journal.entry(state.journal, state.config.local, now(), command, mode)
 
   defp validate_operation(:owner, _version), do: :ok
+  defp validate_operation({:maintenance, op}, _version), do: Retention.validate(op)
 
   defp validate_operation({:command, {:compare_and_swap, _, _, _, _}, _mode}, 1),
     do: {:error, {:command_version_required, 2}}
@@ -192,16 +301,43 @@ defmodule Concord.Engine.Mirror.Replica do
   defp validate_operation({:command, command, mode}, version) when mode in [:available, :paired],
     do: CommandSchema.validate_replay(version, command)
 
+  defp admit(state, pending) do
+    if Lineage.active?(state.journal.lineage),
+      do: Retention.admit(state.machine, pending.machine, state.config),
+      else: :ok
+  end
+
+  defp validate_pending(journal, machine) do
+    case Journal.prepared(journal) do
+      :error -> :ok
+      {:ok, entry} -> validate_maintenance(entry, machine)
+    end
+  end
+
+  defp validate_maintenance(%LogEntry{operation: {:mirror_compact, _, _, _, _} = op}, machine),
+    do: Retention.validate(op, machine)
+
+  defp validate_maintenance(_, _), do: :ok
+
   defp install(state, %LogEntry{op_number: index} = entry, mode) do
     case Journal.fetch(state.journal, index) do
       {:ok, ^entry} -> {:reply, :ok, state}
       {:ok, _conflict} -> {:reply, {:error, :mirror_divergent_history}, state}
+      :compacted -> compacted_reply(state, entry)
       :error -> install_next(state, entry, mode)
     end
   end
 
+  defp compacted_reply(state, entry) do
+    if Journal.cursor(state.journal, entry.op_number) == Lineage.entry_cursor(entry),
+      do: {:reply, :ok, state},
+      else: {:reply, {:error, {:mirror_compacted, state.journal.log.base_op_number}}, state}
+  end
+
   defp install_next(state, entry, mode) do
     with :ok <- Journal.validate_next(state.journal, entry),
+         :ok <- validate_maintenance(entry, state.machine),
+         :ok <- Journal.reserve(state.journal, entry),
          pending = evaluate(entry, state.machine),
          :ok <- before_install(state, entry, pending, mode),
          {:ok, journal} <- prepare_remote(state.journal, entry, mode) do
@@ -222,8 +358,13 @@ defmodule Concord.Engine.Mirror.Replica do
       {:ok, ^entry} ->
         {:reply, :ok, state}
 
+      :compacted ->
+        compacted_reply(state, entry)
+
       :error ->
-        commit_install(state, entry, evaluate(entry, state.machine), :replicate)
+        if Journal.prepared(state.journal) == {:ok, entry},
+          do: commit_install(state, entry, evaluate(entry, state.machine), :replicate),
+          else: {:reply, {:error, :mirror_prepared_conflict}, state}
 
       {:ok, _conflict} ->
         {:reply, {:error, :mirror_divergent_history}, state}
@@ -251,7 +392,7 @@ defmodule Concord.Engine.Mirror.Replica do
               %{state | paired_head: Journal.head(journal)}
           end
 
-        {:reply, :ok, state}
+        {:reply, :ok, Checkpoint.maybe_start(state)}
 
       {:error, _reason} = error ->
         reply_error(error, state)
@@ -271,7 +412,13 @@ defmodule Concord.Engine.Mirror.Replica do
         with {:ok, prepared} <- Journal.prepared(journal),
              true <- replaceable?(prepared, entry, mode),
              {:ok, journal} <- Journal.discard_prepared(journal) do
-          Journal.prepare(journal, entry)
+          # The old pending entry has already been durably removed.
+          # Never keep using the previous in-memory journal on failure.
+          case Journal.prepare(journal, entry) do
+            {:error, {:journal_io, _}} = error -> error
+            {:error, reason} -> {:error, {:journal_io, reason}}
+            result -> result
+          end
         else
           false -> {:error, :mirror_prepared_conflict}
           error -> error
@@ -303,12 +450,20 @@ defmodule Concord.Engine.Mirror.Replica do
       paired_head = if paired?, do: Journal.head(journal)
 
       {:reply, {:ok, pending.result},
-       %{state | journal: journal, machine: pending.machine, paired_head: paired_head}}
+       Checkpoint.maybe_start(%{
+         state
+         | journal: journal,
+           machine: pending.machine,
+           paired_head: paired_head
+       })}
     else
       {:error, _reason} = error ->
         reply_error(error, state)
     end
   end
+
+  defp evaluate(%LogEntry{operation: {:mirror_compact, _, _, _, _} = op}, machine),
+    do: Map.put(Retention.evaluate(op, machine), :maintenance, true)
 
   defp evaluate(%LogEntry{operation: {:mirror_owner, _}}, machine),
     do: %{machine: machine, changes: [], result: :ok}
@@ -332,6 +487,9 @@ defmodule Concord.Engine.Mirror.Replica do
       pending.changes
     )
   end
+
+  defp materialize(_state, %{maintenance: true} = pending),
+    do: StateMachine.materialize(pending.machine, pending.changes)
 
   defp materialize(_state, _pending), do: :ok
 
@@ -367,6 +525,10 @@ defmodule Concord.Engine.Mirror.Replica do
   # observable. Recover the WAL before allowing another write at that position.
   defp reply_error({:error, {:journal_io, _reason} = error}, state),
     do: {:stop, error, {:error, error}, state}
+
+  defp reply_error({:error, reason} = error, state)
+       when reason in [:wal_capacity, :mirror_journal_limit],
+       do: {:reply, error, Checkpoint.tick(state)}
 
   defp reply_error(error, state), do: {:reply, error, state}
 
