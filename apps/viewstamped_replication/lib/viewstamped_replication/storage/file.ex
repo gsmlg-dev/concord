@@ -28,7 +28,22 @@ defmodule ViewstampedReplication.Storage.File do
   @checkpoint_name "checkpoint.vsr"
 
   @enforce_keys [:directory, :wal_path, :checkpoint_path, :memory, :write_version]
-  defstruct [:directory, :wal_path, :checkpoint_path, :memory, :write_version, sequence: 0]
+  defstruct [
+    :directory,
+    :wal_path,
+    :checkpoint_path,
+    :memory,
+    :write_version,
+    :checkpoint_digest,
+    :fault_hook,
+    max_checkpoint_bytes: 512 * 1024 * 1024,
+    wal_hard_bytes: :infinity,
+    generation: 0,
+    verify_wal_size: false,
+    checkpoint_bytes: 0,
+    wal_bytes: 0,
+    sequence: 0
+  ]
 
   @impl true
   def open(opts) do
@@ -55,16 +70,13 @@ defmodule ViewstampedReplication.Storage.File do
   @impl true
   def recover(%__MODULE__{} = state) do
     with {:ok, checkpoint_sequence, memory} <- read_checkpoint(state),
-         {:ok, records, valid_bytes} <- read_wal(state.wal_path),
-         :ok <- validate_wal_sequences(records),
-         :ok <- validate_checkpoint_sequence(records, checkpoint_sequence),
-         {:ok, sequence, recovered_memory} <-
-           replay(records, checkpoint_sequence, memory),
+         {:ok, sequence, recovered_memory, valid_bytes} <-
+           replay_wal(state.wal_path, 0, 0, checkpoint_sequence, memory),
          :ok <- validate_identity(state.memory, recovered_memory),
          {:ok, recovered, recovered_memory} <- Memory.recover(recovered_memory),
          :ok <- truncate_tail(state.wal_path, valid_bytes) do
       {:ok, Map.put(recovered, :durable, true),
-       %{state | memory: recovered_memory, sequence: sequence}}
+       %{state | memory: recovered_memory, sequence: sequence, wal_bytes: valid_bytes}}
     end
   end
 
@@ -119,8 +131,33 @@ defmodule ViewstampedReplication.Storage.File do
 
     with {:ok, memory} <- apply_operation_safely(state.memory, operation),
          {:ok, encoded} <- encode({next_sequence, operation}, state.write_version),
+         :ok <- check_active_tail(state, byte_size(encoded)),
          :ok <- append_record(state.wal_path, encoded) do
-      {:ok, %{state | memory: memory, sequence: next_sequence}}
+      {:ok,
+       %{
+         state
+         | memory: memory,
+           sequence: next_sequence,
+           wal_bytes: state.wal_bytes + byte_size(encoded)
+       }}
+    end
+  end
+
+  defp check_active_tail(%{verify_wal_size: false, generation: 0}, _size), do: :ok
+
+  defp check_active_tail(state, size) do
+    with {:ok, %{size: bytes}} <- File.stat(state.wal_path) do
+      cond do
+        bytes != state.wal_bytes ->
+          {:error, :wal_size_changed}
+
+        state.generation > 0 and state.wal_hard_bytes != :infinity and
+            bytes + size > state.wal_hard_bytes ->
+          {:error, :wal_capacity}
+
+        true ->
+          :ok
+      end
     end
   end
 
@@ -138,20 +175,92 @@ defmodule ViewstampedReplication.Storage.File do
     end
   end
 
-  defp replay(records, checkpoint_sequence, memory) do
-    Enum.reduce_while(records, {:ok, checkpoint_sequence, memory}, fn
-      {sequence, _operation}, {:ok, current, memory} when sequence <= checkpoint_sequence ->
-        {:cont, {:ok, max(current, sequence), memory}}
+  # Check sequence numbers even for frames covered by the checkpoint. A
+  # generation establishes a nonzero sequence origin in its verified header.
+  @doc false
+  def replay_wal(path, offset, first_sequence, checkpoint_sequence, memory) do
+    with {:ok, io} <- :file.open(String.to_charlist(path), [:read, :raw, :binary, :read_ahead]) do
+      try do
+        with {:ok, ^offset} <- :file.position(io, offset) do
+          replay_frames(io, offset, first_sequence, checkpoint_sequence, memory)
+        end
+      after
+        :file.close(io)
+      end
+    end
+  end
 
-      {sequence, operation}, {:ok, current, memory} when sequence == current + 1 ->
-        case apply_operation_safely(memory, operation) do
-          {:ok, updated} -> {:cont, {:ok, sequence, updated}}
-          {:error, reason} -> {:halt, {:error, {:invalid_wal_operation, sequence, reason}}}
+  defp replay_frames(io, offset, sequence, checkpoint, memory) do
+    case read_frame(io) do
+      {:ok, {next, operation}, bytes} when next === sequence + 1 ->
+        case replay_operation(memory, next, checkpoint, operation) do
+          {:ok, updated} -> replay_frames(io, offset + bytes, next, checkpoint, updated)
+          {:error, reason} -> {:error, {:invalid_wal_operation, next, reason}}
         end
 
-      {sequence, _operation}, {:ok, current, _memory} ->
-        {:halt, {:error, {:non_contiguous_wal_sequence, current + 1, sequence}}}
-    end)
+      {:ok, {next, _}, _} when is_integer(next) and next > 0 ->
+        {:error, {:non_contiguous_wal_sequence, sequence + 1, next}}
+
+      {:ok, _, _} ->
+        {:error, {:invalid_wal_record, offset, :invalid_record_structure}}
+
+      {:error, reason} ->
+        {:error, {:invalid_wal_record, offset, reason}}
+
+      :eof when checkpoint > sequence ->
+        {:error, {:invalid_checkpoint, {:sequence_ahead_of_wal, checkpoint, sequence}}}
+
+      :eof ->
+        {:ok, sequence, memory, offset}
+    end
+  end
+
+  defp replay_operation(memory, sequence, checkpoint, _) when sequence <= checkpoint,
+    do: {:ok, memory}
+
+  defp replay_operation(memory, _, _, operation), do: apply_operation_safely(memory, operation)
+
+  # Frame lengths are checked by the same decoder used for checkpoints before
+  # reading the body. An ambiguous v1 tail must never be silently repaired.
+  defp read_frame(io) do
+    with {:ok, prefix} <- :file.read(io, 5) do
+      case prefix do
+        <<@magic, @legacy_version>> -> read_body(io, prefix, @legacy_header_size)
+        <<@magic, @version>> -> read_body(io, prefix, @header_size)
+        partial -> decode_frame(partial)
+      end
+    end
+  end
+
+  defp read_body(io, prefix, size) do
+    with {:ok, rest} <- read_bytes(io, size - 5) do
+      header = prefix <> rest
+
+      case decode_one(header) do
+        {:error, {:ambiguous_legacy_record, :payload}} -> read_payload(io, header)
+        {:incomplete, :payload} -> read_payload(io, header)
+        {:incomplete, _} -> :eof
+        result -> result
+      end
+    end
+  end
+
+  defp read_payload(io, <<@magic, _, length::64, _::binary>> = header) do
+    with {:ok, body} <- read_bytes(io, length), do: decode_frame(header <> body)
+  end
+
+  defp read_bytes(io, bytes) do
+    case :file.read(io, bytes) do
+      :eof -> {:ok, <<>>}
+      result -> result
+    end
+  end
+
+  defp decode_frame(data) do
+    case decode_one(data) do
+      {:incomplete, _} -> :eof
+      result -> result
+    end
   end
 
   defp apply_operation(memory, {:hard_state, hard_state}),
@@ -235,35 +344,6 @@ defmodule ViewstampedReplication.Storage.File do
 
       {:error, reason} ->
         {:error, {:checkpoint_read_failed, reason}}
-    end
-  end
-
-  defp read_wal(path) do
-    with {:ok, binary} <- File.read(path) do
-      decode_records(binary, [], 0)
-    end
-  end
-
-  defp decode_records(<<>>, records, valid_bytes),
-    do: {:ok, Enum.reverse(records), valid_bytes}
-
-  defp decode_records(binary, records, valid_bytes) do
-    case decode_one(binary) do
-      {:ok, record, consumed} ->
-        case validate_wal_record(record) do
-          :ok ->
-            <<_record::binary-size(^consumed), rest::binary>> = binary
-            decode_records(rest, [record | records], valid_bytes + consumed)
-
-          {:error, reason} ->
-            {:error, {:invalid_wal_record, valid_bytes, reason}}
-        end
-
-      {:incomplete, _reason} ->
-        {:ok, Enum.reverse(records), valid_bytes}
-
-      {:error, reason} ->
-        {:error, {:invalid_wal_record, valid_bytes, reason}}
     end
   end
 
@@ -390,11 +470,6 @@ defmodule ViewstampedReplication.Storage.File do
     :erlang.crc32(<<version, length::unsigned-big-64>>)
   end
 
-  defp validate_wal_record({sequence, _operation}) when is_integer(sequence) and sequence > 0,
-    do: :ok
-
-  defp validate_wal_record(_record), do: {:error, :invalid_record_structure}
-
   defp validate_checkpoint_size(binary, consumed) do
     if consumed == byte_size(binary), do: :ok, else: {:error, :checkpoint_trailing_bytes}
   end
@@ -466,36 +541,6 @@ defmodule ViewstampedReplication.Storage.File do
     end
   end
 
-  defp validate_wal_sequences(records) do
-    records
-    |> Enum.reduce_while(0, fn {sequence, _operation}, previous ->
-      if sequence == previous + 1,
-        do: {:cont, sequence},
-        else: {:halt, {:error, {:non_contiguous_wal_sequence, previous + 1, sequence}}}
-    end)
-    |> case do
-      sequence when is_integer(sequence) -> :ok
-      {:error, _reason} = error -> error
-    end
-  end
-
-  defp validate_checkpoint_sequence(_records, 0), do: :ok
-
-  defp validate_checkpoint_sequence(records, checkpoint_sequence) do
-    last_sequence =
-      case List.last(records) do
-        {sequence, _operation} -> sequence
-        nil -> 0
-      end
-
-    if checkpoint_sequence <= last_sequence do
-      :ok
-    else
-      {:error,
-       {:invalid_checkpoint, {:sequence_ahead_of_wal, checkpoint_sequence, last_sequence}}}
-    end
-  end
-
   defp write_version(opts) do
     case Keyword.get(opts, :write_version, @legacy_version) do
       version when version in [@legacy_version, @version] -> {:ok, version}
@@ -503,7 +548,8 @@ defmodule ViewstampedReplication.Storage.File do
     end
   end
 
-  defp truncate_tail(path, valid_bytes) do
+  @doc false
+  def truncate_tail(path, valid_bytes) do
     with {:ok, stat} <- File.stat(path) do
       if stat.size == valid_bytes do
         :ok
@@ -588,7 +634,8 @@ defmodule ViewstampedReplication.Storage.File do
     end
   end
 
-  defp sync_directory(directory) do
+  @doc false
+  def sync_directory(directory) do
     with {:ok, file} <- :file.open(String.to_charlist(directory), [:read, :directory]) do
       result = :file.sync(file)
       :ok = :file.close(file)
