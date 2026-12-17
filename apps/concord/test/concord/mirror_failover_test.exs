@@ -142,9 +142,18 @@ defmodule Concord.MirrorFailoverTest do
 
   test "a peer commit interrupted before the original leader's acknowledgement is recovered",
        %{tmp_dir: root} do
+    interrupted_ack(root, false)
+  end
+
+  test "a new owner can checkpoint past an interrupted commit ACK", %{tmp_dir: root} do
+    interrupted_ack(root, true)
+  end
+
+  defp interrupted_ack(root, checkpoint?) do
+    opts = [hook: true, checkpoint: checkpoint?]
     {first, second} = names()
-    a = boot(first, second, first, root, true, hook: true)
-    b = boot(second, first, first, root, true, hook: true)
+    a = boot(first, second, first, root, true, opts)
+    b = boot(second, first, first, root, true, opts)
     assert_state(a, :mirrored, first)
     assert_state(b, :mirrored, first)
     checkpoint = Path.join(root, "hook-entered")
@@ -181,10 +190,62 @@ defmodule Concord.MirrorFailoverTest do
     assert {:ok, 1} = call(b, Concord, :get, ["artifact:in-flight"])
     assert :ok = call(b, Concord, :put, ["after_failover", 2])
 
-    restarted = boot(first, second, first, root, false, hook: true)
+    if checkpoint?, do: checkpoint_and_wait(b)
+
+    restarted = boot(first, second, first, root, false, opts)
     assert_state(restarted, :mirrored, second)
+    if checkpoint?, do: assert(replica_info(restarted).base >= 2)
     assert {:ok, 1} = call(restarted, Concord, :get, ["artifact:in-flight"])
     assert {:ok, 2} = call(restarted, Concord, :get, ["after_failover"])
+  end
+
+  test "an accepted paired prepare survives a lost finalize and a checkpoint jump", %{
+    tmp_dir: root
+  } do
+    {first, second} = names()
+    opts = [checkpoint: true, hook: true]
+    a = boot(first, second, first, root, true, opts)
+    b = boot(second, first, first, root, true, opts)
+    assert_state(a, :mirrored, first)
+    assert_state(b, :mirrored, first)
+    before = replica_info(b).head
+    hook = Path.join(root, "before-paired-accept")
+    assert :ok = set_hook(b, :test_replication_hook, {:pause, hook})
+    caller = self()
+
+    spawn(fn ->
+      result = call(a, ConcordTestMirrorHook, :put_paired, ["artifact:paired", 42])
+      send(caller, {:paired_result, result})
+    end)
+
+    # Pause the owner before its local finish, then stop the peer between
+    # fsync of the paired prepare and delivery of the owner's finalize.
+    assert_eventually(fn -> File.exists?(hook) end)
+    replica = Concord.Engine.Mirror.Replica
+    assert :ok = call(a, :sys, :suspend, [replica])
+    assert :continue_replication = call(b, :erlang, :send, [replica, :continue_replication])
+    assert %{head: ^before, pending?: true, paired_origin: ^first} = replica_info(b)
+    assert :ok = call(b, :sys, :suspend, [replica])
+    assert :ok = call(a, :sys, :resume, [replica])
+    assert_eventually(fn -> elem(replica_info(a).head, 0) == 1 end)
+    crash(b)
+    assert_receive {:paired_result, {:error, _}}, 5_000
+
+    assert_state(a, :degraded, first)
+    assert {:ok, 42} = call(a, Concord, :get, ["artifact:paired"])
+    assert :ok = call(a, Concord, :put, ["later", 2])
+    checkpoint_and_wait(a)
+
+    assert %{lineage: %{confirmed: ^before, candidate: {:canonical, {1, _, ^first}}}} =
+             replica_info(a)
+
+    restarted = boot(second, first, first, root, false, opts)
+    assert_state(restarted, :mirrored, first)
+    assert %{pending?: false, base: 2} = replica_info(restarted)
+    crash(a)
+    assert_state(restarted, :degraded, second)
+    assert {:ok, 42} = call(restarted, Concord, :get, ["artifact:paired"])
+    assert {:ok, 2} = call(restarted, Concord, :get, ["later"])
   end
 
   test "an unconfirmed paired-only prepare does not commit when the owner continues alone",
@@ -225,6 +286,228 @@ defmodule Concord.MirrorFailoverTest do
     assert :ok = call(restarted, Concord, :put, ["promoted-ordinary", 6])
   end
 
+  test "a mixed pair stays on its original journal until both peers opt in", %{tmp_dir: root} do
+    {first, second} = names()
+    a = boot(first, second, first, root, true, checkpoint: true)
+    b = boot(second, first, first, root, true)
+    assert_state(a, :mirrored, first)
+    assert :ok = call(a, Concord, :put, ["before-upgrade", 42])
+    assert %{base: 0, lineage: nil} = replica_info(a)
+    assert %{base: 0, lineage: nil} = replica_info(b)
+    crash(b)
+
+    upgraded = boot(second, first, first, root, false, checkpoint: true)
+    assert_state(upgraded, :mirrored, first)
+    assert_eventually(fn -> replica_info(a).base >= 1 and replica_info(upgraded).base >= 1 end)
+    assert {:ok, 42} = call(upgraded, Concord, :get, ["before-upgrade"])
+  end
+
+  test "an authentic backup below the last peer acknowledgement cannot auto-rejoin", %{
+    tmp_dir: root
+  } do
+    {first, second} = names()
+    opts = [checkpoint: true]
+    a = boot(first, second, first, root, true, opts)
+    b = boot(second, first, first, root, true, opts)
+    assert_state(a, :mirrored, first)
+    assert :ok = call(a, Concord, :put, ["key", 1])
+    old_head = replica_info(b).head
+    crash(b)
+    dir = Path.join(root, hd(String.split(Atom.to_string(second), "@")))
+    backup = Path.join(root, "backup")
+    File.cp_r!(dir, backup)
+
+    b = boot(second, first, first, root, false, opts)
+    assert_state(b, :mirrored, first)
+    assert :ok = call(a, Concord, :put, ["key", 2])
+    assert elem(replica_info(a).lineage.confirmed, 0) > elem(old_head, 0)
+    crash(b)
+    File.rename!(dir, Path.join(root, "current"))
+    File.rename!(backup, dir)
+
+    restored = boot(second, first, first, root, false, opts)
+    assert_eventually(fn -> routing_status(restored) == {:error, :mirror_peer_rollback} end)
+    assert %{armed: false, head: ^old_head} = replica_info(restored)
+    assert {:error, :mirror_peer_rollback} = call(a, Concord, :put, ["key", 3])
+  end
+
+  test "v1 receipt, peer lineage and artifact eligibility survive a checkpoint jump and role reversal",
+       %{tmp_dir: root} do
+    opts = [checkpoint: true, hook: true]
+    {first, second} = names()
+    a = boot(first, second, first, root, true, opts)
+    b = boot(second, first, first, root, true, opts)
+    assert_state(a, :mirrored, first)
+    assert_state(b, :mirrored, first)
+    assert :ok = call(a, Concord, :put, ["guard", 1])
+    old_head = replica_info(b).head
+    crash(b)
+    assert_state(a, :degraded, first)
+
+    txn = %{
+      compare: [{:mod_revision, "guard", :==, 1}],
+      success: [{:put, "guard", 2, %{}}, {:put, "artifact:checkpoint", "descriptor", %{}}],
+      failure: []
+    }
+
+    txn_opts = [idempotency_key: "checkpoint-request"]
+
+    assert {:ok, %{succeeded: true, revision: 2} = receipt} =
+             call(a, Concord.Txn, :commit, [txn, txn_opts])
+
+    # More than a relay batch of incompressible pages forces resume by offset.
+    payload = :crypto.strong_rand_bytes(2_500_000)
+    assert :ok = call(a, Concord, :put, ["payload", payload])
+    checkpoint_and_wait(a)
+    assert :ok = call(a, Concord, :put, ["state", "checkpoint"])
+    checkpoint_and_wait(a)
+    assert replica_info(a).base > elem(old_head, 0)
+    assert :ok = call(a, Concord, :put, ["state", "tail"])
+    assert :ok = set_hook(a, :test_recovery_hook, {:error, :missing_bytes})
+
+    joined = boot(second, first, first, root, false, opts)
+
+    assert_eventually(fn ->
+      info = replica_info(joined)
+      info.base > elem(old_head, 0) and info.head == replica_info(a).head
+    end)
+
+    assert %{armed: false} = replica_info(joined)
+    assert :ok = set_hook(a, :test_recovery_hook, :ok)
+    assert_state(joined, :mirrored, first)
+    crash(a)
+    assert_state(joined, :degraded, second)
+    assert {:ok, "tail"} = call(joined, Concord, :get, ["state"])
+    assert {:ok, ^payload} = call(joined, Concord, :get, ["payload"])
+    assert {:ok, ^receipt} = call(joined, Concord.Txn, :resolve, ["checkpoint-request"])
+    assert {:ok, ^receipt} = call(joined, Concord.Txn, :commit, [txn, txn_opts])
+
+    assert {:error, :idempotency_conflict} =
+             call(joined, Concord.Txn, :commit, [%{txn | compare: []}, txn_opts])
+
+    assert :ok = call(joined, Concord, :put, ["winner", "second"])
+    checkpoint_and_wait(joined)
+    crash(joined)
+
+    stale_a = boot(first, second, first, root, false, opts)
+    assert {:error, :cluster_not_ready} = call(stale_a, Concord, :put, ["unsafe", "no"])
+    recovered_b = boot(second, first, first, root, false, opts)
+    assert_state(recovered_b, :mirrored, second)
+    assert_state(stale_a, :mirrored, second)
+    crash(recovered_b)
+    assert_state(stale_a, :degraded, first)
+    assert {:ok, "second"} = call(stale_a, Concord, :get, ["winner"])
+    assert {:ok, ^receipt} = call(stale_a, Concord.Txn, :resolve, ["checkpoint-request"])
+  end
+
+  test "v2 CAS token survives a checkpoint, peer replacement and cold restart", %{tmp_dir: root} do
+    opts = [checkpoint: true, command_version: 2]
+    {first, second} = names()
+    a = boot(first, second, first, root, true, opts)
+    b = boot(second, first, first, root, true, opts)
+    assert_state(a, :mirrored, first)
+    assert {:ok, %{succeeded: true, revision: token}} = cas(a, "first", 0)
+    crash(b)
+    assert_state(a, :degraded, first)
+    assert {:ok, %{succeeded: true, revision: current}} = cas(a, "updated", token)
+    checkpoint_and_wait(a)
+    crash(a)
+    a = boot(first, second, first, root, false, opts)
+    b = boot(second, first, first, root, false, opts)
+    assert_state(b, :mirrored, first)
+    assert replica_info(b).base >= 2
+    crash(a)
+    assert_state(b, :degraded, second)
+    assert {:ok, %{succeeded: false, revision: ^current}} = cas(b, "stale", token)
+    assert {:ok, %{succeeded: true, revision: next}} = cas(b, "new", current)
+    assert next == current + 1
+    assert :ok = call(b, Concord, :delete, ["cas"])
+    assert {:ok, %{succeeded: true, revision: recreated}} = cas(b, "recreated", 0)
+    assert recreated > next
+    assert {:ok, %{succeeded: false}} = cas(b, "stale", current)
+  end
+
+  defp cas(peer, value, revision),
+    do: call(peer, Concord.KV, :compare_and_swap, ["cas", value, [mod_revision: revision]])
+
+  defp checkpoint_and_wait(peer) do
+    {index, _, _} = replica_info(peer).head
+    assert :ok = call(peer, Concord.Engine.Mirror, :checkpoint, [])
+    assert_eventually(fn -> replica_info(peer).base >= index end)
+  end
+
+  defp replica_info(peer) do
+    name = call(peer, :erlang, :node, [])
+    {:ok, info} = call(peer, Concord.Engine.Mirror.Replica, :call, [name, :info])
+    info
+  end
+
+  @tag timeout: 180_000
+  test "2,000 overwrites bound both journals and histories across a cold pair restart",
+       %{tmp_dir: root} do
+    {first, second} = names()
+    opts = [checkpoint: true, checkpoint_ops: 128, retain_revisions: 256]
+    a = boot(first, second, first, root, true, opts)
+    b = boot(second, first, first, root, true, opts)
+    assert_state(a, :mirrored, first)
+    assert_state(b, :mirrored, first)
+    for n <- 1..2_000, do: assert(:ok == call(a, Concord, :put, ["fixed", n]))
+
+    for peer <- [a, b] do
+      assert_eventually(fn ->
+        c = checkpoint_stats(peer)
+        info = replica_info(peer)
+
+        c.compact_revision == 1_744 and c.history_count <= 257 and not c.in_progress and
+          info.lineage.confirmed == info.head and is_nil(info.lineage.candidate)
+      end)
+
+      assert checkpoint_stats(peer).generation >= 2
+      checkpoint_and_wait(peer)
+      stats = checkpoint_stats(peer)
+      assert stats.revision == 2_000
+      assert stats.journal_bytes == 0
+      assert stats.journal_entries == 0
+      assert stats.wal_bytes < 4_096
+      assert stats.last_error == nil
+      if System.get_env("CONCORD_MIRROR_REPORT"), do: IO.inspect(stats, label: "cold cut")
+    end
+
+    before_idle = Enum.map([a, b], &checkpoint_stats/1)
+
+    for _ <- 1..10 do
+      call(a, Concord.Engine.Mirror, :cleanup_periodically, [[]])
+    end
+
+    Process.sleep(500)
+    assert Enum.map([a, b], &checkpoint_stats/1) == before_idle
+
+    for host <- [first, second] do
+      path = Path.join(root, hd(String.split(Atom.to_string(host), "@")))
+      refute File.exists?(Path.join(path, "replica.wal"))
+      assert length(Path.wildcard(Path.join(path, "*.wal"))) <= 2
+    end
+
+    crash(b)
+    crash(a)
+    a = boot(first, second, first, root, false, opts)
+    b = boot(second, first, first, root, false, opts)
+    assert_state(a, :mirrored, first)
+    assert_state(b, :mirrored, first)
+
+    for peer <- [a, b] do
+      assert {:ok, 2_000} = call(peer, Concord, :get, ["fixed"])
+      stats = checkpoint_stats(peer)
+      assert stats.revision == 2_000 and stats.compact_revision == 1_744
+      assert stats.history_count <= 257
+      assert stats.base_op_number >= 2_000
+    end
+  end
+
+  defp checkpoint_stats(peer) do
+    call(peer, Concord.Engine.Mirror, :checkpoint_status, []).checkpoint
+  end
+
   defp names do
     token = Base.encode16(:crypto.strong_rand_bytes(6), case: :lower)
     {:"a_#{token}@127.0.0.1", :"b_#{token}@127.0.0.1"}
@@ -255,6 +538,12 @@ defmodule Concord.MirrorFailoverTest do
       assume_single_writer: true,
       bootstrap: bootstrap?
     ]
+
+    mirror_opts =
+      Keyword.merge(
+        mirror_opts,
+        Keyword.take(opts, [:checkpoint, :command_version, :checkpoint_ops, :retain_revisions])
+      )
 
     mirror_opts =
       if Keyword.get(opts, :hook, false) do

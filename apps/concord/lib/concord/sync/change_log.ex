@@ -7,7 +7,7 @@ defmodule Concord.Sync.ChangeLog do
   and automatic compaction to bound memory usage.
   """
 
-  alias Concord.Sync.Event
+  alias Concord.Sync.{Dispatcher, Event}
 
   @table :concord_change_log
   @default_max_entries 100_000
@@ -44,6 +44,12 @@ defmodule Concord.Sync.ChangeLog do
   @doc false
   @spec append_new([Event.t()]) :: [Event.t()]
   def append_new(events) when is_list(events) do
+    {inserted, _dropped} = append_batch(events)
+    inserted
+  end
+
+  @doc false
+  def append_batch(events) do
     inserted =
       events
       |> Enum.with_index()
@@ -54,8 +60,45 @@ defmodule Concord.Sync.ChangeLog do
       end)
       |> Enum.reverse()
 
-    maybe_compact()
-    inserted
+    {inserted, maybe_compact()}
+  end
+
+  @doc false
+  def clear_mirror do
+    :ets.select_delete(@table, [{{{:_, {{:mirror, :_}, :_, :_}}, :_}, [], [true]}])
+  end
+
+  @doc false
+  def mirror_page(after_revision, high, limit) do
+    # The table is ordered by {revision, id}. Start immediately before the
+    # first possible Mirror event and read one extra row to detect a split.
+    page({after_revision + 1, 0}, high, limit, [])
+  end
+
+  defp page(key, high, remaining, acc) do
+    case :ets.next_lookup(@table, key) do
+      :"$end_of_table" ->
+        {:ok, Enum.reverse(acc), high}
+
+      {{revision, _}, _} when revision > high.revision ->
+        {:ok, Enum.reverse(acc), high}
+
+      {{revision, {{:mirror, _}, _, _}}, _} when remaining == 0 ->
+        completed_page(acc, revision, high)
+
+      {{_, {{:mirror, _}, _, _}} = next, [{_, event}]} ->
+        page(next, high, remaining - 1, [event | acc])
+
+      {next, _} ->
+        page(next, high, remaining, acc)
+    end
+  end
+
+  defp completed_page(acc, following_revision, high) do
+    case Enum.drop_while(acc, &(&1.revision == following_revision)) do
+      [] -> {:error, :revision_exceeds_limit}
+      [last | _] = events -> {:ok, Enum.reverse(events), %{high | revision: last.revision}}
+    end
   end
 
   @doc """
@@ -102,7 +145,17 @@ defmodule Concord.Sync.ChangeLog do
   Compacts the change log to keep only entries after `keep_revision`.
   """
   @spec compact(non_neg_integer()) :: non_neg_integer()
-  def compact(keep_revision) do
+  def compact(keep_revision) when is_integer(keep_revision) and keep_revision >= 0 do
+    case Process.whereis(Dispatcher) do
+      server when is_pid(server) and server != self() ->
+        GenServer.call(server, {:compact, keep_revision})
+
+      _ ->
+        compact_local(keep_revision)
+    end
+  end
+
+  defp compact_local(keep_revision) do
     case :ets.whereis(@table) do
       :undefined ->
         0
@@ -116,31 +169,24 @@ defmodule Concord.Sync.ChangeLog do
     end
   end
 
-  # Compact if over the configured max size
+  # Never leave half a transaction in the cache. A single revision larger
+  # than the configured cap is evicted in full and creates a detectable gap.
   defp maybe_compact do
     max = Application.get_env(:concord, :change_log_max_entries, @default_max_entries)
+    size = :ets.info(@table, :size)
 
-    case :ets.whereis(@table) do
-      :undefined ->
-        :ok
+    if size > max, do: evict(size - div(max * 4, 5), nil, 0), else: 0
+  end
+
+  defp evict(remaining, boundary, dropped) do
+    case :ets.first(@table) do
+      {revision, id} = key when remaining > 0 or revision == boundary ->
+        :ets.delete(@table, key)
+        dropped = if match?({{:mirror, _}, _, _}, id), do: revision, else: dropped
+        evict(remaining - 1, revision, dropped)
 
       _ ->
-        size = :ets.info(@table, :size)
-
-        if size > max do
-          # Keep the latest 80% of entries
-          keep = div(max * 4, 5)
-          drop = size - keep
-
-          keys =
-            :ets.select(@table, [{{{:"$1", :"$2"}, :_}, [], [{{:"$1", :"$2"}}]}])
-            |> Enum.sort()
-            |> Enum.take(drop)
-
-          Enum.each(keys, &:ets.delete(@table, &1))
-        end
-
-        :ok
+        dropped
     end
   end
 
