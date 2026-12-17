@@ -1,0 +1,25 @@
+# Mirror storage acceptance under two 768 MiB limits
+
+Use a disposable Linux Docker host with cgroup v2, private cgroup namespaces, memory and swap accounting, `memory.peak`, PSI, `/proc/self/smaps_rollup`, Bash and GNU `timeout`. The script creates a private internal network and two containers under distinct cgroups. It publishes no ports and uses no host mounts. Each replica uses its own random directory under the container's writable `/tmp`. Both containers and their test data are removed on exit.
+
+Use a local, self-contained test image with a clean umbrella checkout as its working directory, Elixir/OTP on PATH, and this revision's test dependencies and applications compiled in `_build/test/lib/*/ebin`. Include the scripts in the image. Keep `/tmp` writable across container restarts. Do not include production data, cookies or service settings. The harness invokes Elixir directly, bypassing the image entrypoint and Mix compilation.
+
+```bash
+set -o pipefail
+scripts/mirror_768/run.sh concord-test:local 2>&1 | tee mirror-smoke.log
+IDLE_SECONDS=1800 scripts/mirror_768/run.sh concord-test:local 2>&1 | tee mirror-idle.log
+```
+
+Each run emits a run ID, image ID, timestamps, node architecture and per-phase observations. Save the image source revision with the logs. A nonzero exit includes diagnostics from both nodes. A successful run requires both nodes to pass both phases.
+
+* The workload commits 2,000 overwrites of a single synthetic key through one writer with command version 2. Each node waits for replicated maintenance at floor 1,744 with at most 257 history rows, then explicitly checkpoints twice. Both generation WALs together must be smaller than the active WAL measured before checkpointing. The legacy WAL must be gone.
+* The second start reuses only those container layers. Both nodes must recover the local value and revision 2,000, a fully checkpointed committed head, and the same retention bound. During the idle window WAL size must remain stable. The default ten-second smoke run reports CPU. Windows of at least 1,800 seconds also enforce average CPU of at most 3% of one core.
+* Both phases require verified `memory.max=805306368`, `memory.swap.max=0`, zero OOM events and kills, final current memory at most 640 MiB and cgroup peak at most 704 MiB per node. Logs include sampled WAL, journal, history, request and file sizes, BEAM, RSS/PSS, GC, reductions, mailbox, CPU, I/O and memory pressure. The final memory reading is a sample. The kernel peak covers the phase up to the last check.
+
+Running on one host covers the container memory contract for this synthetic storage case. For a separate amd64/arm64 NAS run, prepare native images from the same revision, one container per isolated test host. Reuse the creation arguments in `run.sh` with the same fresh test run ID and random test cookie on both hosts. Replace the local Docker network with a private test-only network resolving `mirror-a.test` and `mirror-b.test` to the respective test containers. Allow Erlang distribution only inside that network. Start both, collect each phase's exit and logs, restart the same two containers once, and remove only those test containers afterward. Missing kernel measurements leave the resource check unverified.
+
+Record long churn, physical power loss, failover, ESS multipart and cross-architecture results separately. This workload sends no S3 traffic and cannot diagnose HTTP 503 responses.
+
+## Local long history and snapshot test
+
+From an umbrella root with compiled test dependencies, run `elixir -pa '_build/test/lib/*/ebin' scripts/mirror_768/soak.exs`. This uses random temporary files. Each of the three profiles runs 100,000 Core operations and 20 full snapshot codec round trips. The profiles use one key, 10,000 rotating keys and unique create/delete pairs. The script checks revisions, current values, history budgets, file digest and full snapshot equality. This test exercises neither per-write WAL sync nor the cgroup contract.
