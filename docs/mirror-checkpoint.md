@@ -13,7 +13,7 @@ This feature is opt-in for the two-host Mirror engine. It requires a matching bu
 
 ## Options and signals
 
-All values below are proposed defaults for this build. Calibrate from a real workload before enabling.
+The following defaults apply to Concord 3.3.0. Calibrate them with a representative workload before enabling checkpointing.
 
 | Mirror option | Default | Behavior |
 | --- | ---: | --- |
@@ -74,4 +74,4 @@ Sync event retention is independent. For checked local Mirror reads use `Concord
 
 ## Verification
 
-See [the resource harness](../scripts/mirror_768/README.md). The storage fault suite in `generation_test.exs` simulates publication failures, a lost rename, missing or damaged roots and sealed files, torn tails and ENOSPC. Process kills in the failover tests model abrupt VM death. Neither substitutes for real power loss. Four small WAL fixtures come from original 3.2.1 and 3.2.2 binaries with each command version. The generator takes a release tag without the v prefix and an output directory, run under that release. The real pair must also pass the NAS workload and the separate ESS multipart gate before deployment.
+See [the resource harness](https://github.com/gsmlg-dev/concord/tree/v3.3.0/scripts/mirror_768). The storage fault suite in `generation_test.exs` simulates publication failures, a lost rename, missing or damaged roots and sealed files, torn tails and ENOSPC. Process kills in the failover tests model abrupt VM death. Neither substitutes for real power loss. Four small WAL fixtures come from original 3.2.1 and 3.2.2 binaries with each command version. The generator takes a release tag without the v prefix and an output directory, run under that release. The real pair must also pass the NAS workload and the separate ESS multipart gate before deployment.

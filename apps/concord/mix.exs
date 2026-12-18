@@ -1,8 +1,8 @@
 defmodule Concord.MixProject do
   use Mix.Project
 
-  @version "3.2.2"
-  @ex_turso_version "3.2.2"
+  @version "3.3.0"
+  @ex_turso_version "3.3.0"
 
   def project do
     [
@@ -30,6 +30,7 @@ defmodule Concord.MixProject do
           "../../docs/v1/observability.md",
           "../../docs/v1/backup-restore.md",
           "../../docs/v1/configuration.md",
+          "../../docs/mirror-checkpoint.md",
           "../../docs/v1/DESIGN.md",
           "CHANGELOG.md",
           "LICENSE"
@@ -44,7 +45,8 @@ defmodule Concord.MixProject do
             "../../docs/v1/elixir-guide.md",
             "../../docs/v1/observability.md",
             "../../docs/v1/backup-restore.md",
-            "../../docs/v1/configuration.md"
+            "../../docs/v1/configuration.md",
+            "../../docs/mirror-checkpoint.md"
           ],
           Architecture: [
             "../../docs/v1/DESIGN.md"

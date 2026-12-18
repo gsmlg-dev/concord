@@ -27,7 +27,7 @@
 
 ```elixir
 def deps do
-  [{:concord, "~> 3.0.0-beta"}]
+  [{:concord, "~> 3.3.0"}]
 end
 ```
 
@@ -207,8 +207,8 @@ Turso/libSQL, use the optional Ecto adapter shipped by `ex_turso`:
 ```elixir
 def deps do
   [
-    {:concord, "~> 3.0.0-beta"},
-    {:ex_turso, "~> 3.0.0-beta"},
+    {:concord, "~> 3.3.0"},
+    {:ex_turso, "~> 3.3.0"},
     {:ecto_sql, "~> 3.14"}
   ]
 end
@@ -280,8 +280,18 @@ During a network partition the deployment must ensure that only one side
 accepts writes. Wrap background mutations in
 `Concord.Engine.Mirror.with_paired_writes/1` to require durable
 acknowledgements from both hosts. Apply the scope in each process performing
-those mutations, including spawned tasks. Journal storage grows with
-replicated operations. Provision disk space for the full command history.
+those mutations, including spawned tasks.
+
+By default the journal retains the full command history. To bound it, back
+up both roots, upgrade both peers, then set `checkpoint: true` with matching
+retention options on both hosts. The default window is 1,024 revisions.
+Historical reads at or below the compacted revision return
+`{:error, {:compacted, floor}}`. Check each host with
+`Concord.Engine.Mirror.checkpoint_status/0`.
+
+Read the [checkpoint migration guide](https://github.com/gsmlg-dev/concord/blob/v3.3.0/docs/mirror-checkpoint.md)
+before enabling this feature. Once either host persists a ready or active
+anchor, you cannot disable checkpointing in place.
 
 ## Performance
 

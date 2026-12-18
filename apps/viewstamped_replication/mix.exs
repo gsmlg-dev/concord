@@ -2,7 +2,7 @@ defmodule ViewstampedReplication.MixProject do
   use Mix.Project
 
   @source_url "https://github.com/gsmlg-dev/concord/tree/main/apps/viewstamped_replication"
-  @version "3.2.2"
+  @version "3.3.0"
 
   def project do
     [
