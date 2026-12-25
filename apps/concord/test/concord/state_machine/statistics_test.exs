@@ -13,6 +13,44 @@ defmodule Concord.StateMachine.StatisticsTest do
     {:erlang, :external_size, 1}
   ]
 
+  test "warmed single-key puts and checked transactions only validate the changed key without retention" do
+    for size <- [50, 500, 2_500, 5_000, 10_000] do
+      state =
+        1..size
+        |> Stream.chunk_every(500)
+        |> Enum.reduce(Core.init(), fn batch, state ->
+          entries = Enum.map(batch, &{"key-#{&1}", "v"})
+
+          {{:ok, _}, next} =
+            Core.apply(context(state.command_count + 1), {:put_many, entries}, state)
+
+          next
+        end)
+
+      {:ok, state, _} = Core.apply_with_changes(1, context(100), {:put, "key-1", "warm"}, state)
+
+      txn = %{
+        compare: [{:exists, "key-1", :==, true}],
+        success: [{:put, "key-1", "txn", %{}}],
+        failure: []
+      }
+
+      {{:ok, state, put_changes}, put_calls} =
+        profile(fn -> Core.apply_with_changes(1, context(101), {:put, "key-1", "put"}, state) end)
+
+      {{{:ok, %{succeeded: true}}, state, txn_changes}, txn_calls} =
+        profile(fn -> Core.apply_with_changes(1, context(102), {:txn, txn}, state) end)
+
+      refute Map.has_key?(state.statistics, :retention)
+
+      for {changes, calls} <- [{put_changes, put_calls}, {txn_changes, txn_calls}] do
+        assert [current: "key-1", history: {"key-1", _}, store: "key-1"] = Enum.sort(changes)
+        assert calls[{Core, :representation_conflict_status, 1}] == 0
+        assert calls[{Core, :representation_key_consistent?, 2}] == 1
+      end
+    end
+  end
+
   for count <- [10_000, 100_000] do
     @tag timeout: 60_000
     test "statistics skip #{count} records and their values in current and version-zero states" do

@@ -90,6 +90,7 @@ defmodule Concord.StateMachine.Core.State do
           current_keys: :gb_trees.tree(),
           history_keys: :gb_trees.tree(),
           statistics: %{
+            optional(:checked_projection) => {map(), map()},
             optional(:retention) => map(),
             memory: non_neg_integer(),
             conflicts: :gb_trees.tree(),
@@ -147,7 +148,7 @@ defmodule Concord.StateMachine.Core do
         command = normalize_current_command(command)
 
         case ensure_current_representation(command, state) do
-          :ok -> apply_current(context, command, state)
+          :ok -> apply_current(context, command, state) |> remember_checked_projection(command)
           {:error, reason} -> {{:error, reason}, state}
         end
 
@@ -163,7 +164,6 @@ defmodule Concord.StateMachine.Core do
     working = Map.put_new(state, :__concord_changes__, %{})
     {result, next} = finalize_apply(do_apply(context, command, working), working)
     next = RetentionIndex.refresh(state, next, Map.keys(next.__concord_changes__))
-    next = remember_checked_projection(next, command)
     {result, if(tracked?, do: next, else: Map.delete(next, :__concord_changes__))}
   end
 
@@ -1094,22 +1094,18 @@ defmodule Concord.StateMachine.Core do
      state |> rebuild_listing_indexes() |> rebuild_indexes_deterministic() |> rebuild_statistics()}
   end
 
-  # Only for Mirror's incrementally maintained current representation. The
-  # first write checks every key. finalize_statistics then checks changed keys.
-  # Pin the immutable roots, never a persisted flag or hash. A replacement,
-  # bulk command, lease, or conflict takes the ordinary validation path.
-  defp remember_checked_projection(state, command) do
-    index = state.statistics.retention
-
-    next =
-      if incremental_command?(command) and map_size(state.leases) == 0 and
-           :gb_trees.is_empty(state.statistics.conflicts) do
-        Map.put(index, :checked_projection, {state.store, state.current})
-      else
-        Map.delete(index, :checked_projection)
-      end
-
-    %{state | statistics: %{state.statistics | retention: next}}
+  # Admission checks the whole projection once, then finalize_statistics checks
+  # changed keys. Pin the immutable roots only after both checks, independently
+  # of Mirror retention. Snapshots never carry this derived cache.
+  defp remember_checked_projection({result, state}, command) do
+    if incremental_command?(command) and map_size(state.store) > 0 and
+         map_size(state.leases) == 0 and map_size(state.indexes) == 0 and
+         :gb_trees.is_empty(state.statistics.conflicts) do
+      statistics = Map.put(state.statistics, :checked_projection, {state.store, state.current})
+      {result, %{state | statistics: statistics}}
+    else
+      {result, state}
+    end
   end
 
   defp ensure_current_representation({:drop_index, name}, state) do
@@ -1131,7 +1127,7 @@ defmodule Concord.StateMachine.Core do
          current: current,
          leases: leases,
          indexes: indexes,
-         statistics: %{retention: %{checked_projection: {store, current}}, conflicts: {0, nil}}
+         statistics: %{checked_projection: {store, current}, conflicts: {0, nil}}
        })
        when map_size(leases) == 0 and map_size(indexes) == 0,
        do: :ok
@@ -1263,7 +1259,9 @@ defmodule Concord.StateMachine.Core do
           else: :gb_trees.delete_any(key, conflicts)
       end)
 
-    %{state | statistics: %{state.statistics | conflicts: conflicts, changes: %{}}}
+    # Legacy and compatibility commands also finalize here, without admission.
+    statistics = Map.delete(state.statistics, :checked_projection)
+    %{state | statistics: %{statistics | conflicts: conflicts, changes: %{}}}
   end
 
   defp mark_statistics_key(state, key) do

@@ -311,19 +311,31 @@ defmodule Concord.MirrorRetentionTest do
     assert {:stop, {:mirror_invalid_replay, 7}} = Replica.init(config)
   end
 
-  test "incremental projection validation cannot hide a replaced store or current map" do
-    machine = Retention.attach(Core.init()) |> write({:put, "k", 1})
-    assert Map.has_key?(machine.statistics.retention, :checked_projection)
+  test "incremental validation checks replaced maps, leases and legacy state with or without retention" do
+    for initial <- [Core.init(), Retention.attach(Core.init())] do
+      machine = write(initial, {:put, "k", 1})
+      assert Map.has_key?(machine.statistics, :checked_projection)
 
-    for broken <- [%{machine | store: %{}}, %{machine | current: %{}}] do
-      assert {{:error, {:legacy_state_requires_reconciliation, _}}, ^broken, []} =
-               execute(broken, {:put, "other", 2})
+      for broken <- [
+            %{machine | store: %{}},
+            %{machine | current: %{}},
+            %{machine | leases: %{1 => %{keys: ["orphan"]}}},
+            %{machine | representation: :legacy}
+          ] do
+        assert {{:error, {:legacy_state_requires_reconciliation, _}}, ^broken, []} =
+                 execute(broken, {:put, "other", 2})
+      end
+
+      indexed = %{machine | indexes: %{legacy: {:identity}}}
+
+      assert {{:error, {:legacy_indexes_require_migration, [:legacy]}}, ^indexed, []} =
+               execute(indexed, {:put, "other", 2})
+
+      assert {:ok, snapshot} = Core.snapshot(machine)
+      refute Map.has_key?(snapshot.state, :statistics)
+      assert {:ok, restored} = Core.restore(snapshot)
+      refute Map.has_key?(Retention.attach(restored).statistics, :checked_projection)
     end
-
-    assert {:ok, snapshot} = Core.snapshot(machine)
-    refute Map.has_key?(snapshot.state, :statistics)
-    assert {:ok, restored} = Core.restore(snapshot)
-    refute Map.has_key?(Retention.attach(restored).statistics.retention, :checked_projection)
   end
 
   defp seeded_journal(dir, primary) do
