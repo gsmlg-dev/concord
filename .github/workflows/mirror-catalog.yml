@@ -1,0 +1,56 @@
+name: Mirror catalog
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/mirror-catalog.yml'
+      - 'scripts/mirror_768/catalog.exs'
+      - 'apps/concord/lib/concord/engine/mirror/**'
+      - 'apps/concord/lib/concord/state_machine.ex'
+      - 'apps/concord/lib/concord/state_machine/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    env:
+      MIX_ENV: test
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: erlef/setup-beam@v1
+        with:
+          elixir-version: '1.19.6'
+          otp-version: '28'
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Compile test modules
+        run: |
+          mix local.hex --force
+          mix local.rebar --force
+          mix deps.get
+          mix compile --warnings-as-errors
+      - name: Compare independent cgroups without swap
+        shell: bash
+        run: |
+          compare() {
+            local rows=$1 mib=$2 mode digest reference=''
+            for mode in full compact; do
+              sudo systemd-run --quiet --wait --pipe --collect --working-directory="$PWD" \
+                --uid="$(id -u)" --gid="$(id -g)" --setenv="PATH=$PATH" --setenv="HOME=$HOME" \
+                --property="MemoryMax=${mib}M" --property=MemorySwapMax=0 \
+                --setenv="MIRROR_LIMIT_MIB=$mib" --setenv="MIRROR_ROWS=$rows" \
+                --setenv="MIRROR_VIEWS=$mode" --setenv="ERL_FLAGS=+S 2:2 +SDcpu 1 +SDio 1" \
+                "$(command -v elixir)" -pa '_build/test/lib/*/ebin' scripts/mirror_768/catalog.exs \
+                | tee "$RUNNER_TEMP/catalog-$mode.log"
+              digest=$(sed -n 's/^PASS .*stream_sha256=//p' "$RUNNER_TEMP/catalog-$mode.log")
+              [[ -n "$digest" && ( -z "$reference" || "$digest" == "$reference" ) ]] || return 1
+              reference=$digest
+            done
+          }
+          compare 25000 768
+          compare 285840 3072
