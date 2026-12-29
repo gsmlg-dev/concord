@@ -5,6 +5,7 @@ on:
     paths:
       - '.github/workflows/mirror-catalog.yml'
       - 'scripts/mirror_768/catalog.exs'
+      - 'scripts/mirror_768/pair.*'
       - 'apps/concord/lib/concord/engine/mirror.ex'
       - 'apps/concord/lib/concord/engine/mirror/**'
       - 'apps/viewstamped_replication/lib/viewstamped_replication/storage/checkpoint_stream.ex'
@@ -19,7 +20,7 @@ permissions:
 jobs:
   compare:
     runs-on: ubuntu-latest
-    timeout-minutes: 18
+    timeout-minutes: 50
     env:
       MIX_ENV: test
     steps:
@@ -74,3 +75,14 @@ jobs:
           else
             exit 1
           fi
+
+
+          # These modes emit the same v1 tables in sorted key order. Compare
+          # digests within this pair and check every value/revision in both.
+          run_catalog 285840 1536 ordered '+MMmcs 0' | tee "$RUNNER_TEMP/catalog-ordered.log"
+          run_catalog 285840 512 disk '+MMmcs 0' | tee "$RUNNER_TEMP/catalog-disk.log"
+          ordered=$(sed -n 's/^PASS .*stream_sha256=//p' "$RUNNER_TEMP/catalog-ordered.log")
+          disk=$(sed -n 's/^PASS .*stream_sha256=//p' "$RUNNER_TEMP/catalog-disk.log")
+          [[ -n "$ordered" && "$ordered" == "$disk" ]]
+      - name: Verify disk-backed Mirror through cold restart and checkpoint catch-up
+        run: bash scripts/mirror_768/pair.sh

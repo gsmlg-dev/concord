@@ -41,7 +41,25 @@ On cold recovery and peer installation, compact mode can reuse an already decode
 
 Changing the setting requires restarting the replica. It is local to the process and can differ between peers. It does not change journal identity, command versions, Core records, checkpoint format or the single-writer contract. Switching back to `:full` rebuilds both views and requires space for them. The setting does not allow disabling a persisted checkpoint capability.
 
-The live set still grows with current keys. Skipping two ETS views does not bound heap growth, stream decoding, ordered index construction, or concurrent old and new states during rejoin. Measure peak memory at the intended cardinality, including the application and normal maintenance. Keep the migration blocked until [#132](https://github.com/gsmlg-dev/concord/issues/132) and downstream capacity checks pass.
+### Local catalog backend
+
+| `catalog_backend` | Live data | Requirements |
+| --- | --- | --- |
+| `:maps` (default) | Store and current maps plus an ordered key index | Either view mode |
+| `:ordered` | One immutable ordered key tree containing live records | `checkpoint: true`, compact views |
+| `:disk` | One immutable ordered key tree containing local file offsets, lengths and CRCs | Same as ordered, with writable scratch space beside the journal directory |
+
+Both new modes select compact views when omitted. An explicit `:full` conflicts with these modes. Use the matching VSR package for the streaming table API. Configure this independently per replica and restart to switch. No offline rewrite, membership change or new protocol flag is needed. Old map readers can consume the resulting stream. The order of rows and therefore its byte digest may change. Each transfer verifies the digest of the actual offered bytes.
+
+A current record defines the common store projection. Older raw backup values, tuples and other exact encodings are retained as sparse exceptions until replacement or deletion. Snapshot recovery rejects duplicate keys, missing projections, value or expiry mismatches, invalid revisions and inconsistent leases. New streams check corresponding keys in order. Older unsorted streams need an additional temporary key set for the unordered suffix. The writer validates records in its existing bounded steps before publication. Index reconstruction, exceptional rows, leases, large individual records and the final installation can still occupy the replica for longer.
+
+The disk backend uses an exclusive temporary file unlinked before the first row is written. It requires Unix open-file unlink semantics. Place the journal and its parent directory on a real local filesystem with free capacity. A memory-backed filesystem consumes the memory budget. The per-replica file is disposable and never reopened. There is no application row cache. The kernel can retain file pages and charge them to the cgroup. Each read checks length, CRC, decoded size and key. Only committed changes reach the file. Failure after a WAL commit requires replica recovery and a client may observe an uncertain result. Use normal idempotency and CAS rules.
+
+A checkpoint pins the old slots until completion, cancellation or failure. Freed slots are reused and coalesced. Peer installation builds a separate file and swaps it in only after the target journal publishes its recovery root. On restart the replica rebuilds from the verified snapshot and committed suffix, preserving any pending prepare. The file adds no second commit point. No local handles, callbacks or offsets are sent to a peer. This keeps Mirror as the only writer and avoids routing commands through a second database engine with independent revision semantics.
+
+Inspect `checkpoint.catalog` for `backend` and `rows`. Disk mode adds `bytes` (allocated extent), `live_bytes` (active slots including padding), `pinned` and `cache_bytes` (application row cache only). Provision extra disk for holes, pinned slots, two live files during installation and the generations and staging described above. Directory listings omit the open unlinked files. The index, old backup exceptions, receipts, histories, Sync events, secondary indexes and in-flight results still use memory. These modes do not impose a constant total memory or disk bound.
+
+Use the [isolated acceptance harness](../scripts/mirror_768/README.md) to measure the intended workload. Keep migration blocked until [#132](https://github.com/gsmlg-dev/concord/issues/132) and downstream capacity checks pass.
 
 ## Recovery and replication invariants
 
