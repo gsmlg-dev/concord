@@ -37,6 +37,8 @@ The event `[:concord, :mirror, :checkpoint]` carries native duration, generation
 
 Mirror accepts `materialized_views: :full` (default) or `:compact` in its local configuration, independently of checkpoint negotiation. Compact mode skips the legacy `:concord_store` and `:concord_current` ETS copies at startup, on commit, during maintenance and after peer installation. Use public Concord reads, including revision and paginated queries. Keep `:full` if local integrations read those ETS tables directly. The history, lease, index and Sync views remain available.
 
+On cold recovery and peer installation, compact mode can reuse an already decoded current value in the corresponding store row. The decoder checks exact term equality first. A mismatch stays intact for normal validation. CRC, digest, duplicate-key, safe peer decoding and revision checks are unchanged. This requires the matching VSR package.
+
 Changing the setting requires restarting the replica. It is local to the process and can differ between peers. It does not change journal identity, command versions, Core records, checkpoint format or the single-writer contract. Switching back to `:full` rebuilds both views and requires space for them. The setting does not allow disabling a persisted checkpoint capability.
 
 The live set still grows with current keys. Skipping two ETS views does not bound heap growth, stream decoding, ordered index construction, or concurrent old and new states during rejoin. Measure peak memory at the intended cardinality, including the application and normal maintenance. Keep the migration blocked until [#132](https://github.com/gsmlg-dev/concord/issues/132) and downstream capacity checks pass.

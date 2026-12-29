@@ -117,11 +117,14 @@ defmodule ViewstampedReplication.Storage.CheckpointStream do
   defp put_blocks(_, <<>>), do: :ok
   defp put_blocks(io, part), do: :file.write(io, part)
 
-  def read(path, limit, options) do
+  # An optional in-process callback can propose a value from an earlier
+  # field for sharing. It cannot change any decoded key or value. Every
+  # row still goes through framing, CRC, ETF and duplicate-key checks.
+  def read(path, limit, options, share \\ nil) do
     with {:ok, %{type: :regular, size: size}} when size <= limit <- File.lstat(path),
          {:ok, io} <- :file.open(String.to_charlist(path), [:read, :raw, :binary, :read_ahead]) do
       try do
-        decode(io, size, options)
+        decode(io, size, options, share)
       after
         :file.close(io)
       end
@@ -131,37 +134,47 @@ defmodule ViewstampedReplication.Storage.CheckpointStream do
     end
   end
 
-  defp decode(io, size, options) do
+  defp decode(io, size, options, share) do
     reader = {io, size, options}
 
     with {:ok, {@format, %{state_machine: %{state: scalars}} = snapshot, fields}, reader}
          when is_map(scalars) and is_list(fields) <- next_record(reader),
-         {:ok, state, {_, 0, _}} <- read_fields(reader, fields, scalars) do
+         {:ok, state, {_, 0, _}} <- read_fields(reader, fields, scalars, share) do
       {:ok, put_in(snapshot.state_machine.state, state)}
     else
       _ -> {:error, :invalid_checkpoint_stream}
     end
   end
 
-  defp read_fields(reader, [], state), do: {:ok, state, reader}
+  defp read_fields(reader, [], state, _share), do: {:ok, state, reader}
 
-  defp read_fields(reader, [{field, count} | fields], state)
+  defp read_fields(reader, [{field, count} | fields], state, share)
        when is_atom(field) and not is_map_key(state, field) and is_integer(count) and count >= 0 do
-    with {:ok, rows, reader} <- read_rows(reader, count, %{}) do
-      read_fields(reader, fields, Map.put(state, field, rows))
+    lookup = if share, do: fn key -> share.(field, state, key) end
+
+    with {:ok, rows, reader} <- read_rows(reader, count, %{}, lookup) do
+      read_fields(reader, fields, Map.put(state, field, rows), share)
     end
   end
 
-  defp read_fields(_, _, _), do: :invalid
+  defp read_fields(_, _, _, _), do: :invalid
 
-  defp read_rows(reader, 0, rows), do: {:ok, rows, reader}
+  defp read_rows(reader, 0, rows, _lookup), do: {:ok, rows, reader}
 
-  defp read_rows(reader, count, rows) do
+  defp read_rows(reader, count, rows, lookup) do
     with {:ok, {key, value}, reader} when not is_map_key(rows, key) <- next_record(reader) do
-      read_rows(reader, count - 1, Map.put(rows, key, value))
+      row = share_equal(lookup, key, value)
+      read_rows(reader, count - 1, Map.put(rows, key, row), lookup)
     else
       _ -> :invalid
     end
+  end
+
+  defp share_equal(nil, _key, value), do: value
+
+  defp share_equal(lookup, key, value) do
+    candidate = lookup.(key)
+    if candidate === value, do: candidate, else: value
   end
 
   defp next_record({io, remaining, options}) do

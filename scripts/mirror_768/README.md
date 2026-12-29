@@ -37,6 +37,8 @@ done
 
 Set `MIRROR_LIMIT_MIB` to require an externally configured cgroup v2 limit, a readable kernel peak and zero swap. The variable verifies the limit, it cannot impose one. Use separate cgroups for independent peaks. Start with 25,000 rows at 768 MiB and use 3 GiB for diagnostic runs at 285,840 rows. The full target at 768 MiB remains a separate acceptance gate. Always use disposable storage and allow room for one temporary stream file.
 
+CI additionally measures the full compact catalog at 768 MiB with the experimental VM flag `+MMmcs 0` to isolate the cost of cached memory segments. A kernel OOM in this diagnostic is reported as a blocked capacity result in the job summary. Read that result separately from the required A/B checks. The diagnostic does not change runtime defaults or establish ESS headroom.
+
 The script records the write phase, Core snapshot validation, stream encoding, decoding, process restore and full readback. It checks all values and modification revisions and verifies the stream digest. Compare digests across modes on the same runtime. The writer exits before recovery. Both processes share the VM, page cache and cumulative peaks. Restore timing includes decoding and derived indexes. RSS and cgroup totals include overlapping costs. Do not sum them with ETS or BEAM bytes.
 
 This experiment omits WAL, background workers, ESS and peer traffic. It cannot certify a cold VM restart, catch-up or the NAS migration. Keep the two-node resource test, failover suite and downstream ESS workload separate.

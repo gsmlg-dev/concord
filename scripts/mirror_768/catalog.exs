@@ -1,7 +1,7 @@
 # Issue #132. Run each mode in its own disposable cgroup and VM.
 # MIRROR_VIEWS=compact elixir -pa '_build/test/lib/*/ebin' scripts/mirror_768/catalog.exs
 defmodule MirrorCatalog do
-  alias Concord.Engine.Mirror.Retention
+  alias Concord.Engine.Mirror.{Checkpoint, Retention}
   alias Concord.StateMachine
   alias Concord.StateMachine.Core
   alias ViewstampedReplication.Storage.CheckpointStream
@@ -95,7 +95,8 @@ defmodule MirrorCatalog do
 
   defp restore(path, count, mode) do
     start = System.monotonic_time(:microsecond)
-    {:ok, %{state_machine: snapshot}} = CheckpointStream.read(path, @limit, [:safe])
+    share = Checkpoint.row_sharing(%{materialized_views: mode})
+    {:ok, %{state_machine: snapshot}} = CheckpointStream.read(path, @limit, [:safe], share)
     sample(:stream_read, count, start)
     {:ok, restored} = Core.restore(snapshot)
     machine = Retention.attach(restored)

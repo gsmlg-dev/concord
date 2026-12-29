@@ -263,6 +263,27 @@ defmodule ViewstampedReplication.Storage.GenerationTest do
     assert {:error, :mirror_path_has_unexpected_files} = Generation.check_path(path)
   end
 
+  test "sharing is confined to exactly equal decoded values", %{tmp_dir: path} do
+    file = Path.join(path, "stream")
+    data = snapshot(4, %{"key" => %{payload: [1, 2, 3]}})
+    assert {:ok, bytes, _} = Generation.write_stream(file, data)
+
+    reuse = fn
+      :store, %{current: rows}, key -> Map.fetch!(rows, key)
+      _, _, _ -> :wrong_value
+    end
+
+    assert {:ok, ^data} = result = Generation.read_stream(file, bytes, reuse)
+    state = elem(result, 1).state_machine.state
+    assert :erts_debug.same(state.current["key"], state.store["key"])
+
+    assert {:ok, ^data} =
+             Generation.read_stream(file, bytes, fn _, _, _ -> %{payload: [1.0, 2, 3]} end)
+
+    File.write!(file, "extra", [:append])
+    assert {:error, :invalid_checkpoint_stream} = Generation.read_stream(file, bytes + 5, reuse)
+  end
+
   test "multi-block values round-trip and invalid rows are rejected", %{tmp_dir: path} do
     file = Path.join(path, "stream")
     data = snapshot(4, %{"large" => :binary.copy("abcd", 550_000)})

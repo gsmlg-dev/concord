@@ -5,7 +5,10 @@ on:
     paths:
       - '.github/workflows/mirror-catalog.yml'
       - 'scripts/mirror_768/catalog.exs'
+      - 'apps/concord/lib/concord/engine/mirror.ex'
       - 'apps/concord/lib/concord/engine/mirror/**'
+      - 'apps/viewstamped_replication/lib/viewstamped_replication/storage/checkpoint_stream.ex'
+      - 'apps/viewstamped_replication/lib/viewstamped_replication/storage/generation.ex'
       - 'apps/concord/lib/concord/state_machine.ex'
       - 'apps/concord/lib/concord/state_machine/**'
   workflow_dispatch:
@@ -37,16 +40,19 @@ jobs:
       - name: Compare independent cgroups without swap
         shell: bash
         run: |
+          run_catalog() {
+            local rows=$1 mib=$2 mode=$3 flags=${4:-}
+            sudo systemd-run --wait --pipe --collect --working-directory="$PWD" \
+              --uid="$(id -u)" --gid="$(id -g)" --setenv="PATH=$PATH" --setenv="HOME=$HOME" \
+              --property="MemoryMax=${mib}M" --property=MemorySwapMax=0 \
+              --setenv="MIRROR_LIMIT_MIB=$mib" --setenv="MIRROR_ROWS=$rows" \
+              --setenv="MIRROR_VIEWS=$mode" --setenv="ERL_FLAGS=+S 2:2 +SDcpu 1 +SDio 1 $flags" \
+              "$(command -v elixir)" -pa '_build/test/lib/*/ebin' scripts/mirror_768/catalog.exs
+          }
           compare() {
             local rows=$1 mib=$2 mode digest reference=''
             for mode in full compact; do
-              sudo systemd-run --quiet --wait --pipe --collect --working-directory="$PWD" \
-                --uid="$(id -u)" --gid="$(id -g)" --setenv="PATH=$PATH" --setenv="HOME=$HOME" \
-                --property="MemoryMax=${mib}M" --property=MemorySwapMax=0 \
-                --setenv="MIRROR_LIMIT_MIB=$mib" --setenv="MIRROR_ROWS=$rows" \
-                --setenv="MIRROR_VIEWS=$mode" --setenv="ERL_FLAGS=+S 2:2 +SDcpu 1 +SDio 1" \
-                "$(command -v elixir)" -pa '_build/test/lib/*/ebin' scripts/mirror_768/catalog.exs \
-                | tee "$RUNNER_TEMP/catalog-$mode.log"
+              run_catalog "$rows" "$mib" "$mode" | tee "$RUNNER_TEMP/catalog-$mode.log"
               digest=$(sed -n 's/^PASS .*stream_sha256=//p' "$RUNNER_TEMP/catalog-$mode.log")
               [[ -n "$digest" && ( -z "$reference" || "$digest" == "$reference" ) ]] || return 1
               reference=$digest
@@ -54,3 +60,17 @@ jobs:
           }
           compare 25000 768
           compare 285840 3072
+
+          # Measure the remaining gap separately from the required A/B checks.
+          # Report a kernel-confirmed limit hit explicitly. Any other failure
+          # (including a bad read or checksum) fails the job.
+          log="$RUNNER_TEMP/catalog-constrained.log"
+          if run_catalog 285840 768 compact '+MMmcs 0' 2>&1 | tee "$log"; then
+            grep '^PASS ' "$RUNNER_TEMP/catalog-compact.log" | grep -Fxf - "$log"
+            echo '285,840 synthetic rows with +MMmcs 0 completed at 768 MiB. ESS headroom remains unverified.' >> "$GITHUB_STEP_SUMMARY"
+          elif grep -Eiq 'result: oom-kill|finished with result .oom-kill.' "$log"; then
+            echo '::warning::Blocked by #132. The full compact catalog hit the 768 MiB cgroup limit.'
+            echo '**Blocked** — kernel OOM during full compact catalog measurement at 768 MiB.' >> "$GITHUB_STEP_SUMMARY"
+          else
+            exit 1
+          fi

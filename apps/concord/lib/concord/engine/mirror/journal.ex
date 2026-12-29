@@ -2,7 +2,7 @@ defmodule Concord.Engine.Mirror.Journal do
   @moduledoc false
 
   alias Concord.{CommandEnvelope, CommandSchema}
-  alias Concord.Engine.Mirror.{Lineage, Retention}
+  alias Concord.Engine.Mirror.{Checkpoint, Lineage, Retention}
   alias ViewstampedReplication.{Log, LogEntry}
   alias ViewstampedReplication.Storage.Generation, as: Storage
 
@@ -33,7 +33,7 @@ defmodule Concord.Engine.Mirror.Journal do
              max_checkpoint_bytes: Map.get(config, :checkpoint_max_bytes, 536_870_912),
              wal_hard_bytes: Map.get(config, :wal_hard_bytes, :infinity)
            ),
-         {:ok, recovered, storage} <- Storage.recover(storage),
+         {:ok, recovered, storage} <- Storage.recover(storage, Checkpoint.row_sharing(config)),
          {:ok, storage} <- bind_identity(recovered, storage, config, identity),
          journal = %__MODULE__{
            storage: storage,
