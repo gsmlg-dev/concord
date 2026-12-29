@@ -27,7 +27,7 @@
 
 ```elixir
 def deps do
-  [{:concord, "~> 3.3.0"}]
+  [{:concord, "~> 3.4.0"}]
 end
 ```
 
@@ -207,8 +207,8 @@ Turso/libSQL, use the optional Ecto adapter shipped by `ex_turso`:
 ```elixir
 def deps do
   [
-    {:concord, "~> 3.3.0"},
-    {:ex_turso, "~> 3.3.0"},
+    {:concord, "~> 3.4.0"},
+    {:ex_turso, "~> 3.4.0"},
     {:ecto_sql, "~> 3.14"}
   ]
 end
@@ -289,7 +289,7 @@ Historical reads at or below the compacted revision return
 `{:error, {:compacted, floor}}`. Check each host with
 `Concord.Engine.Mirror.checkpoint_status/0`.
 
-Read the [checkpoint migration guide](https://github.com/gsmlg-dev/concord/blob/v3.3.0/docs/mirror-checkpoint.md)
+Read the [checkpoint migration guide](https://github.com/gsmlg-dev/concord/blob/v3.4.0/docs/mirror-checkpoint.md)
 before enabling this feature. Once either host persists a ready or active
 anchor, you cannot disable checkpointing in place.
 

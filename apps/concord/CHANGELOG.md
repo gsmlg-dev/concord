@@ -5,6 +5,32 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.4.0] - 2026-12-30
+
+### Added
+
+- Mirror replicas can omit the two legacy ETS copies with
+  `materialized_views: :compact` (#133).
+- Set `catalog_backend: :ordered` to share one ordered in-memory tree or
+  `:disk` to keep committed rows in a disposable local file with an in-memory
+  key index (#134). Both modes stream the existing checkpoint format and
+  expose local counters under `checkpoint.catalog`.
+
+### Fixed
+
+- A disarmed owner with a pending available write can now bring a stale
+  peer up to the committed head before resolving the prepare (#134).
+
+### Upgrade notes
+
+- Defaults remain `:maps` and `:full`. The new catalog backends require
+  checkpointing and select compact views. Disk mode requires a writable
+  journal parent on a filesystem that supports unlinking open files.
+  Recovery still uses the verified checkpoint and WAL. See the
+  [operations guide](https://github.com/gsmlg-dev/concord/blob/v3.4.0/docs/mirror-checkpoint.md).
+- Use matching 3.4.0 releases of all three umbrella packages. No WAL,
+  snapshot version or command protocol migration is required.
+
 ## [3.3.1] - 2026-12-25
 
 ### Fixed

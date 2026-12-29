@@ -2,7 +2,7 @@ defmodule Turso.MixProject do
   use Mix.Project
 
   @source_url "https://github.com/gsmlg-dev/concord/tree/main/apps/ex_turso"
-  @version "3.3.1"
+  @version "3.4.0"
 
   def project do
     [

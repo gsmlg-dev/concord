@@ -1,8 +1,8 @@
 defmodule Concord.MixProject do
   use Mix.Project
 
-  @version "3.3.1"
-  @ex_turso_version "3.3.1"
+  @version "3.4.0"
+  @ex_turso_version "3.4.0"
 
   def project do
     [
