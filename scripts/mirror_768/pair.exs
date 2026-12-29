@@ -4,6 +4,7 @@ defmodule MirrorPair do
   alias Concord.Engine.Mirror.Replica
 
   @batch 100
+  @window 1_024
   @mib 1_048_576
 
   def run([root, role, phase, rows, mode]) do
@@ -33,6 +34,7 @@ defmodule MirrorPair do
       catalog_backend: :disk,
       command_version: 1,
       checkpoint: true,
+      retain_revisions: @window,
       checkpoint_interval_ms: 900_000
     ]
 
@@ -76,6 +78,12 @@ defmodule MirrorPair do
       if stats().in_progress, do: await_cut()
     end
 
+    # Maintenance advances the op number without a user revision. Drain
+    # the final floor movement before asserting a cut with no WAL suffix.
+    # Only the next transaction and its maintenance may follow that cut.
+    target = max(0, revision(cut_rows) - @window)
+    wait(fn -> stats().compact_revision == target end)
+    await_cut()
     sample(config, :before_checkpoint)
     :ok = Mirror.checkpoint()
     await_cut()
