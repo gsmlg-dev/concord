@@ -6,11 +6,11 @@ defmodule Concord.MirrorCheckpointTest do
 
   @moduletag :tmp_dir
 
-  for tag <- ["3.2.1", "3.2.2"], version <- [1, 2] do
-    @tag tag_name: tag, command_version: version
-    test "recover #{tag} v#{version}, cut the prefix and replay only the committed tail",
+  for tag <- ["3.2.1", "3.2.2"], version <- [1, 2], mode <- [:full, :compact] do
+    @tag tag_name: tag, command_version: version, views: mode
+    test "recover #{tag} v#{version} with #{mode} views, cut the prefix and replay only the committed tail",
          context do
-      config = load_fixture(context)
+      config = Map.put(load_fixture(context), :materialized_views, context.views)
       assert {:ok, first} = Replica.init(config)
       assert first.journal.committed == 4 and first.machine.revision == 4
       assert first.machine.current["k"].value == 2

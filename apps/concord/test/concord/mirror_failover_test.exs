@@ -400,6 +400,87 @@ defmodule Concord.MirrorFailoverTest do
     assert {:ok, ^receipt} = call(stale_a, Concord.Txn, :resolve, ["checkpoint-request"])
   end
 
+  test "compact views preserve Sync, ordered reads, leases and CAS across a mixed-mode rejoin",
+       %{tmp_dir: root} do
+    {first, second} = names()
+    full = [checkpoint: true, command_version: 2, retain_revisions: 2]
+    compact = Keyword.put(full, :materialized_views, :compact)
+    a = boot(first, second, first, root, true, compact)
+    b = boot(second, first, first, root, true, full)
+    assert_state(a, :mirrored, first)
+    assert_state(b, :mirrored, first)
+
+    assert {:ok, cursor} = call(a, Concord.Sync, :event_cursor, [])
+    assert {:ok, %{succeeded: true, revision: token}} = cas(b, "first", 0)
+
+    assert_eventually(fn ->
+      match?(
+        {:ok, [%{key: "cas", type: :put}], _},
+        call(a, Concord.Sync, :checked_changes, [cursor])
+      )
+    end)
+
+    assert_compact_views(a)
+
+    for table <- [:concord_store, :concord_current] do
+      assert [{"cas", %{value: "first"}}] = call(b, :ets, :lookup, [table, "cas"])
+    end
+
+    crash(b)
+    assert_state(a, :degraded, first)
+    assert {:ok, %{succeeded: true, revision: current}} = cas(a, "second", token)
+    assert {:ok, %{lease_id: id}} = call(a, Concord.Lease, :grant, [300])
+    assert {:ok, _} = call(a, Concord.KV, :put, ["page/b", "two", [lease: id]])
+    assert :ok = call(a, Concord, :put, ["page/a", "one"])
+    assert_eventually(fn -> checkpoint_stats(a).compact_revision > 0 end)
+    checkpoint_and_wait(a)
+    assert_compact_views(a)
+    assert call(a, :ets, :info, [:concord_history, :size]) == checkpoint_stats(a).history_count
+
+    # The secondary restarts with a different local policy, behind the base.
+    joined = boot(second, first, first, root, false, compact)
+    assert_state(joined, :mirrored, first)
+    assert replica_info(joined).base > 1
+    assert_compact_views(joined)
+    crash(a)
+    assert_state(joined, :degraded, second)
+
+    assert {:ok, [%{key: "page/a", value: "one"}], %{has_more: true}} =
+             call(joined, Concord.KV, :list, [[prefix: "page/", limit: 1]])
+
+    assert {:ok, [%{key: "page/b", value: "two"}], %{has_more: false}} =
+             call(joined, Concord.KV, :list, [[range: {"page/a" <> <<0>>, "page0"}]])
+
+    assert {:ok, %{succeeded: false, current_kv: %{mod_revision: ^current}}} =
+             cas(joined, "stale", token)
+
+    assert {:ok, _} = call(joined, Concord.Lease, :revoke, [id])
+    assert {:error, :not_found} = call(joined, Concord, :get, ["page/b"])
+    checkpoint_and_wait(joined)
+    crash(joined)
+
+    restored = boot(second, first, first, root, false, compact)
+    assert_compact_views(restored)
+    assert {:error, :cluster_not_ready} = call(restored, Concord, :put, ["unsafe", 1])
+    other = boot(first, second, first, root, false, full)
+    assert_state(restored, :mirrored, second)
+    assert_state(other, :mirrored, second)
+    assert {:ok, %{succeeded: true}} = cas(other, "fresh", current)
+    assert {:ok, "fresh"} = call(restored, Concord, :get, ["cas"])
+    assert_compact_views(restored)
+    assert [{"cas", %{value: "fresh"}}] = call(other, :ets, :lookup, [:concord_current, "cas"])
+  end
+
+  defp assert_compact_views(peer) do
+    for table <- [:concord_store, :concord_current] do
+      assert :undefined == call(peer, :ets, :whereis, [table])
+    end
+
+    for table <- [:concord_history, :concord_leases, :concord_index_registry] do
+      assert :undefined != call(peer, :ets, :whereis, [table])
+    end
+  end
+
   test "v2 CAS token survives a checkpoint, peer replacement and cold restart", %{tmp_dir: root} do
     opts = [checkpoint: true, command_version: 2]
     {first, second} = names()
@@ -542,7 +623,13 @@ defmodule Concord.MirrorFailoverTest do
     mirror_opts =
       Keyword.merge(
         mirror_opts,
-        Keyword.take(opts, [:checkpoint, :command_version, :checkpoint_ops, :retain_revisions])
+        Keyword.take(opts, [
+          :checkpoint,
+          :command_version,
+          :checkpoint_ops,
+          :retain_revisions,
+          :materialized_views
+        ])
       )
 
     mirror_opts =

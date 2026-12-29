@@ -38,7 +38,7 @@ defmodule Concord.Engine.Mirror.Replica do
          {:ok, machine} <- replay(journal, seed),
          :ok <- validate_pending(journal, machine),
          :ok <- Transfer.discard_staging(config) do
-      StateMachine.materialize(machine)
+      project(config, machine, :all)
       :ok = Dispatcher.reset(machine.revision)
 
       state = %{
@@ -88,7 +88,7 @@ defmodule Concord.Engine.Mirror.Replica do
              machine.compact_revision >= state.machine.compact_revision,
          {:ok, journal} <- Journal.install(state.journal, payload, new_lineage) do
       machine = Retention.attach(machine)
-      StateMachine.materialize(machine)
+      project(state.config, machine, :all)
       :ok = Dispatcher.reset(machine.revision)
 
       {:ok,
@@ -475,8 +475,12 @@ defmodule Concord.Engine.Mirror.Replica do
     %{result: result, machine: machine, changes: changes, context: context, command: command}
   end
 
+  defp project(config, machine, changes) do
+    StateMachine.materialize(machine, changes, Map.get(config, :materialized_views, :full))
+  end
+
   defp materialize(state, %{context: context, command: command} = pending) do
-    StateMachine.materialize(pending.machine, pending.changes)
+    project(state.config, pending.machine, pending.changes)
 
     Observer.committed(
       context,
@@ -488,8 +492,8 @@ defmodule Concord.Engine.Mirror.Replica do
     )
   end
 
-  defp materialize(_state, %{maintenance: true} = pending),
-    do: StateMachine.materialize(pending.machine, pending.changes)
+  defp materialize(state, %{maintenance: true} = pending),
+    do: project(state.config, pending.machine, pending.changes)
 
   defp materialize(_state, _pending), do: :ok
 

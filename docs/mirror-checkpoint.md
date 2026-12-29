@@ -33,6 +33,14 @@ Byte options use integer bytes. The WAL trigger plus the reserve must be less th
 
 The event `[:concord, :mirror, :checkpoint]` carries native duration, generation, WAL and checkpoint bytes and base op, with outcome in metadata. It contains no keys or values. Check `last_error`, `in_progress`, `active`, the base-to-commit gap, physical directory usage and the peer's eligibility. Capacity errors include `:wal_capacity`, `:mirror_journal_limit`, `:mirror_history_limit`, `:mirror_requests_limit` and `:checkpoint_capacity`. A blocked workload needs capacity or policy review. Retention does not evict a still-valid receipt to admit a new one. Lowering a budget below the required working set can stall progress. A storage error with uncertain durability stops the writer for recovery. Staging-only errors retain the published root and retry with a delay.
 
+## Live catalog memory
+
+Mirror accepts `materialized_views: :full` (default) or `:compact` in its local configuration, independently of checkpoint negotiation. Compact mode skips the legacy `:concord_store` and `:concord_current` ETS copies at startup, on commit, during maintenance and after peer installation. Use public Concord reads, including revision and paginated queries. Keep `:full` if local integrations read those ETS tables directly. The history, lease, index and Sync views remain available.
+
+Changing the setting requires restarting the replica. It is local to the process and can differ between peers. It does not change journal identity, command versions, Core records, checkpoint format or the single-writer contract. Switching back to `:full` rebuilds both views and requires space for them. The setting does not allow disabling a persisted checkpoint capability.
+
+The live set still grows with current keys. Skipping two ETS views does not bound heap growth, stream decoding, ordered index construction, or concurrent old and new states during rejoin. Measure peak memory at the intended cardinality, including the application and normal maintenance. Keep the migration blocked until [#132](https://github.com/gsmlg-dev/concord/issues/132) and downstream capacity checks pass.
+
 ## Recovery and replication invariants
 
 | Position | Meaning |

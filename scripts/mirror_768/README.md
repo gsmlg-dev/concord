@@ -23,3 +23,20 @@ Record long churn, physical power loss, failover, ESS multipart and cross-archit
 ## Local long history and snapshot test
 
 From an umbrella root with compiled test dependencies, run `elixir -pa '_build/test/lib/*/ebin' scripts/mirror_768/soak.exs`. This uses random temporary files. Each of the three profiles runs 100,000 Core operations and 20 full snapshot codec round trips. The profiles use one key, 10,000 rotating keys and unique create/delete pairs. The script checks revisions, current values, history budgets, file digest and full snapshot equality. This test exercises neither per-write WAL sync nor the cgroup contract.
+
+## Live catalog comparison for #132
+
+Use a fresh VM per mode. From the compiled umbrella root, run the synthetic create-only workload with the same row generator, batch size and command version as [#132](https://github.com/gsmlg-dev/concord/issues/132).
+
+```bash
+export ERL_FLAGS='+S 2:2 +SDcpu 1 +SDio 1'
+for mode in full compact; do
+  MIRROR_VIEWS=$mode MIRROR_ROWS=285840 elixir -pa '_build/test/lib/*/ebin' scripts/mirror_768/catalog.exs
+done
+```
+
+Set `MIRROR_LIMIT_MIB` to require an externally configured cgroup v2 limit, a readable kernel peak and zero swap. The variable verifies the limit, it cannot impose one. Use separate cgroups for independent peaks. Start with 25,000 rows at 768 MiB and use 3 GiB for diagnostic runs at 285,840 rows. The full target at 768 MiB remains a separate acceptance gate. Always use disposable storage and allow room for one temporary stream file.
+
+The script records the write phase, Core snapshot validation, stream encoding, decoding, process restore and full readback. It checks all values and modification revisions and verifies the stream digest. Compare digests across modes on the same runtime. The writer exits before recovery. Both processes share the VM, page cache and cumulative peaks. Restore timing includes decoding and derived indexes. RSS and cgroup totals include overlapping costs. Do not sum them with ETS or BEAM bytes.
+
+This experiment omits WAL, background workers, ESS and peer traffic. It cannot certify a cold VM restart, catch-up or the NAS migration. Keep the two-node resource test, failover suite and downstream ESS workload separate.
