@@ -14,18 +14,26 @@ defmodule Concord.StateMachine.Core.RetentionIndex do
       |> build_garbage(machine, :gb_trees.empty())
 
     expires =
-      Enum.reduce(machine.current, :gb_trees.empty(), fn
-        {key, %{expires_at: at}}, tree when is_integer(at) ->
-          :gb_trees.enter({at, key}, true, tree)
+      :maps.fold(
+        fn
+          key, %{expires_at: at}, tree when is_integer(at) ->
+            :gb_trees.enter({at, key}, true, tree)
 
-        _, tree ->
-          tree
-      end)
+          _, _, tree ->
+            tree
+        end,
+        :gb_trees.empty(),
+        machine.current
+      )
 
     requests =
-      Enum.reduce(machine.requests, :gb_trees.empty(), fn {key, entry}, tree ->
-        :gb_trees.enter({entry.revision, entry.cached_at, key}, true, tree)
-      end)
+      :maps.fold(
+        fn key, entry, tree ->
+          :gb_trees.enter({entry.revision, entry.cached_at, key}, true, tree)
+        end,
+        :gb_trees.empty(),
+        machine.requests
+      )
 
     install(machine, %{
       garbage: garbage,

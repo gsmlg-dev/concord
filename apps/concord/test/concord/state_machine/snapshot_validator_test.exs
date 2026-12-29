@@ -48,6 +48,76 @@ defmodule Concord.StateMachine.SnapshotValidatorTest do
              SnapshotValidator.validate_v4(state)
   end
 
+  test "unindexed snapshots check all keys, exact values and expiries" do
+    keys = Enum.map(1..1_024, &Integer.to_string/1)
+
+    state = %State{
+      revision: 1,
+      store: Map.new(keys, &{&1, %{value: 1, expires_at: 123}}),
+      current: Map.new(keys, &{&1, %{record(1) | value: 1, expires_at: 123}})
+    }
+
+    assert :ok = SnapshotValidator.validate_v4(state)
+
+    missing = Map.delete(state.store, "321")
+    replaced = Map.put(missing, "other", state.store["321"])
+
+    for store <- [missing, replaced] do
+      assert {:error, :store_current_key_mismatch} =
+               SnapshotValidator.validate_v4(%{state | store: store})
+    end
+
+    for wrong <- [%{value: 1.0, expires_at: 123}, %{value: 1, expires_at: 124}] do
+      assert {:error, {:store_current_mismatch, "321"}} =
+               SnapshotValidator.validate_v4(put_in(state.store["321"], wrong))
+    end
+
+    assert {:error, :index_definition_entry_mismatch} =
+             SnapshotValidator.validate_v4(%{state | index_entries: %{"dangling" => %{}}})
+  end
+
+  test "index validation preserves subset semantics, compressed values and exact keys" do
+    compressed = {:compressed, :zlib, :zlib.compress(:erlang.term_to_binary([1, nil, 2]))}
+    item = %{record(1) | value: compressed}
+
+    state = %State{
+      revision: 1,
+      store: %{"a" => compressed, "b" => compressed},
+      current: %{"a" => item, "b" => item},
+      indexes: %{"by-value" => {:identity}},
+      index_entries: %{"by-value" => %{1 => ["b", "a"], 2 => ["a"]}}
+    }
+
+    assert :ok = SnapshotValidator.validate_v4(state)
+
+    for bucket <- [%{1.0 => ["a"]}, %{nil => ["a"]}, %{1 => ["missing"]}] do
+      assert {:error, :index_entries_mismatch} =
+               SnapshotValidator.validate_v4(put_in(state.index_entries["by-value"], bucket))
+    end
+
+    assert {:error, :index_definition_entry_mismatch} =
+             SnapshotValidator.validate_v4(%{state | index_entries: %{"other" => %{}}})
+  end
+
+  test "lease membership checks both directions and rejects a key claimed twice" do
+    lease = %{id: 1, ttl: 30, expires_at: 31, granted_at: 1, keys: ["key"]}
+
+    state = %State{
+      revision: 1,
+      next_lease_id: 3,
+      store: %{"key" => "value"},
+      current: %{"key" => %{record(1) | lease_id: 1}},
+      leases: %{1 => lease}
+    }
+
+    assert :ok = SnapshotValidator.validate_v4(state)
+
+    for leases <- [%{}, %{1 => %{lease | keys: []}}, %{1 => lease, 2 => %{lease | id: 2}}] do
+      assert {:error, {:lease_membership_mismatch, "key"}} =
+               SnapshotValidator.validate_v4(%{state | leases: leases})
+    end
+  end
+
   test "rejects runtime-identity index names" do
     unsafe_name = self()
 

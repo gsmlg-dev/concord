@@ -190,6 +190,30 @@ defmodule Concord.StateMachine.StatisticsTest do
              assert_memory(Core.from_legacy_tables(Core.init(), %{store: state.store}))
   end
 
+  test "legacy imports still count disjoint keys and duplicate orphan claims exactly once" do
+    record = %Record{value: "v", create_revision: 1, mod_revision: 1, version: 1}
+    lease = %{id: 1, ttl: 60, expires_at: 2_000, granted_at: 1, keys: ["orphan"]}
+
+    data = %{
+      representation: :current,
+      store: %{"left" => "v", "both" => "v"},
+      current: %{"right" => record, "both" => record},
+      leases: %{1 => lease, 2 => %{lease | id: 2}},
+      revision: 1,
+      next_lease_id: 3
+    }
+
+    assert {:ok, state} = Core.restore({:concord_kv, data})
+    expected = ["left", "orphan", "right"]
+
+    assert %{legacy_state_conflict_count: 3, legacy_state_conflicts: ^expected} =
+             assert_memory(state)
+
+    assert {{:error, {:legacy_state_requires_reconciliation, %{count: 3, sample: ^expected}}},
+            ^state} =
+             Core.apply(context(2), {:put, "refused", 1, %{}}, state)
+  end
+
   test "cached healthy statistics never bypass snapshot, restore, command admission or reconciliation validation" do
     {_, state} = Core.apply(context(1), {:put, "key", "original", %{}}, Core.init())
 

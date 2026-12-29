@@ -1208,7 +1208,7 @@ defmodule Concord.StateMachine.Core do
 
   defp representation_conflict_status(state) do
     {count, sample} =
-      Enum.reduce(representation_keys(state), {0, []}, fn key, acc ->
+      reduce_representation_keys(state, {0, []}, fn key, acc ->
         if representation_key_consistent?(state, key),
           do: acc,
           else: add_representation_conflict(acc, key)
@@ -1222,26 +1222,43 @@ defmodule Concord.StateMachine.Core do
     }
   end
 
-  defp representation_keys(state) do
+  # Walk the union without copying every live key into a set. Only an
+  # orphan referenced by several leases can still need deduplication.
+  defp reduce_representation_keys(state, initial, visit) do
+    acc = :maps.fold(fn key, _, acc -> visit.(key, acc) end, initial, state.store)
+
+    acc =
+      :maps.fold(
+        fn key, _, acc ->
+          if Map.has_key?(state.store, key), do: acc, else: visit.(key, acc)
+        end,
+        acc,
+        state.current
+      )
+
     state.leases
-    |> Enum.flat_map(fn {_id, lease} -> lease.keys end)
-    |> Kernel.++(Map.keys(state.store))
-    |> Kernel.++(Map.keys(state.current))
-    |> MapSet.new()
+    |> Stream.flat_map(fn {_id, lease} -> lease.keys end)
+    |> Stream.reject(&(Map.has_key?(state.store, &1) or Map.has_key?(state.current, &1)))
+    |> Stream.uniq()
+    |> Enum.reduce(acc, visit)
   end
 
   # Statistics are derived at ingress and updated for changed keys at command
   # completion. Normal status reads never validate or serialize the store.
   defp rebuild_statistics(state) do
-    memory =
-      Enum.reduce(state.store, 6, fn {key, stored}, size -> size + stored_size(key, stored) end)
-
     conflicts =
-      Enum.reduce(representation_keys(state), :gb_trees.empty(), fn key, conflicts ->
+      reduce_representation_keys(state, :gb_trees.empty(), fn key, conflicts ->
         if representation_key_consistent?(state, key),
           do: conflicts,
           else: :gb_trees.enter(key, true, conflicts)
       end)
+
+    install_statistics(state, conflicts)
+  end
+
+  defp install_statistics(state, conflicts) do
+    memory =
+      :maps.fold(fn key, stored, size -> size + stored_size(key, stored) end, 6, state.store)
 
     %{state | statistics: %{memory: memory, conflicts: conflicts, changes: %{}}}
   end
@@ -1730,7 +1747,7 @@ defmodule Concord.StateMachine.Core do
   @spec restore(term()) :: {:ok, State.t()} | {:error, term()}
   def restore(%{__concord_snapshot_version__: @snapshot_version, state: %State{} = state}) do
     state = normalize_restored_state(state)
-    with :ok <- validate_snapshot_state(state), do: {:ok, rebuild_derived_state(state)}
+    validate_and_rebuild(state)
   end
 
   def restore(%{__concord_snapshot_version__: @snapshot_version}),
@@ -1756,14 +1773,14 @@ defmodule Concord.StateMachine.Core do
 
   def restore(%State{} = state) do
     state = normalize_restored_state(state)
-    with :ok <- validate_snapshot_state(state), do: {:ok, rebuild_derived_state(state)}
+    validate_and_rebuild(state)
   end
 
   def restore(data) when is_map(data) do
     if complete_plain_state_map?(data) do
       representation = Map.get(data, :representation, :legacy)
       state = struct(State, Map.put(data, :representation, representation))
-      with :ok <- validate_snapshot_state(state), do: {:ok, rebuild_derived_state(state)}
+      validate_and_rebuild(state)
     else
       {:error, :invalid_snapshot}
     end
@@ -1772,6 +1789,20 @@ defmodule Concord.StateMachine.Core do
   end
 
   def restore(_snapshot), do: {:error, :invalid_snapshot}
+
+  # Strict validation has already proved exact store/current agreement
+  # and both directions of lease membership. Never trust persisted caches
+  # or take this shortcut for an import validated under legacy rules.
+  defp validate_and_rebuild(state) do
+    with :ok <- validate_snapshot_state(state) do
+      state = rebuild_listing_indexes(state)
+
+      case state.representation do
+        :current -> {:ok, install_statistics(state, :gb_trees.empty())}
+        :legacy -> {:ok, rebuild_statistics(state)}
+      end
+    end
+  end
 
   defp validate_v4_state(state) do
     case SnapshotValidator.validate_v4(state) do
