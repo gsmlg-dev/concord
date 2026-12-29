@@ -25,7 +25,8 @@ defmodule ViewstampedReplication.Storage.Generation do
   def write_stream(path, snapshot, limit \\ @limit),
     do: CheckpointStream.write(path, snapshot, limit)
 
-  def read_stream(path, limit \\ @limit), do: CheckpointStream.read(path, limit, [:safe])
+  def read_stream(path, limit \\ @limit, share \\ nil),
+    do: CheckpointStream.read(path, limit, [:safe], share)
 
   def check_path(path) do
     with {:ok, names} <- File.ls(path) do
@@ -120,15 +121,17 @@ defmodule ViewstampedReplication.Storage.Generation do
 
   defp open_root(_, _, _), do: {:error, :invalid_generation_root}
 
-  def recover(%{generation: 0} = storage), do: WAL.recover(storage)
+  def recover(storage, share \\ nil)
 
-  def recover(%{generation: g, directory: directory} = storage) do
+  def recover(%{generation: 0} = storage, _share), do: WAL.recover(storage)
+
+  def recover(%{generation: g, directory: directory} = storage, share) do
     with {:ok, {^g, manifest_digest}} <- read_root(directory),
          {:ok, {^g, sequence, bytes, digest, memory, sealed_bytes, sealed_digest}} <-
            read_manifest(filename(directory, g, "manifest"), manifest_digest),
          :ok <- validate_checkpoint(storage, memory, bytes, digest),
          :ok <- verify_tail(storage.wal_path, g, sequence, digest, sealed_bytes, sealed_digest),
-         {:ok, snapshot} <- CheckpointStream.read(storage.checkpoint_path, bytes, []),
+         {:ok, snapshot} <- CheckpointStream.read(storage.checkpoint_path, bytes, [], share),
          true <- snapshot.last_op_number == memory.log.base_op_number,
          {:ok, last, updated, valid_bytes} <-
            WAL.replay_wal(storage.wal_path, @wal_header, sequence, sequence, memory),

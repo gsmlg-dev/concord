@@ -3,14 +3,15 @@ defmodule Concord.MirrorCheckpointTest do
 
   alias Concord.Engine.Mirror.{Checkpoint, Journal, Lineage, Replica}
   alias Concord.StateMachine.Core
+  alias ViewstampedReplication.Storage.Generation
 
   @moduletag :tmp_dir
 
-  for tag <- ["3.2.1", "3.2.2"], version <- [1, 2] do
-    @tag tag_name: tag, command_version: version
-    test "recover #{tag} v#{version}, cut the prefix and replay only the committed tail",
+  for tag <- ["3.2.1", "3.2.2"], version <- [1, 2], mode <- [:full, :compact] do
+    @tag tag_name: tag, command_version: version, views: mode
+    test "recover #{tag} v#{version} with #{mode} views, cut the prefix and replay only the committed tail",
          context do
-      config = load_fixture(context)
+      config = Map.put(load_fixture(context), :materialized_views, context.views)
       assert {:ok, first} = Replica.init(config)
       assert first.journal.committed == 4 and first.machine.revision == 4
       assert first.machine.current["k"].value == 2
@@ -104,6 +105,36 @@ defmodule Concord.MirrorCheckpointTest do
     assert {:error, {:journal_io, :enoent}} = Journal.discard_prepared(journal)
     assert {:error, :mirror_bootstrap_required} = Journal.open(config)
     refute File.exists?(wal)
+  end
+
+  test "compact recovery shares exact projections and preserves evidence of corruption",
+       %{tmp_dir: path} do
+    payload = %{items: Enum.to_list(1..100)}
+    context = Core.Context.new!(op_number: 1, timestamp_ms: 1_700_000_000_000)
+    {:ok, state} = Core.apply(context, {:put, "key", payload}, Core.init())
+    {:ok, snapshot} = Core.snapshot(state)
+    logical = %{state_machine: snapshot, last_op_number: 1}
+    share = Checkpoint.row_sharing(%{materialized_views: :compact})
+    assert is_nil(Checkpoint.row_sharing(%{}))
+    assert is_nil(Checkpoint.row_sharing(%{materialized_views: :full}))
+
+    file = Path.join(path, "valid")
+    assert {:ok, bytes, _} = Generation.write_stream(file, logical)
+    assert {:ok, decoded} = Generation.read_stream(file, bytes, share)
+    assert decoded === logical
+    assert {:ok, restored} = Core.restore(decoded.state_machine)
+    assert :erts_debug.same(restored.current["key"].value, restored.store["key"].value)
+
+    for {field, bad} <- [value: %{items: [1.0]}, expires_at: 1] do
+      corrupt = put_in(logical.state_machine.state.store["key"][field], bad)
+      file = Path.join(path, Atom.to_string(field))
+      assert {:ok, bytes, _} = Generation.write_stream(file, corrupt)
+      assert {:ok, decoded} = Generation.read_stream(file, bytes, share)
+      assert decoded === corrupt
+
+      assert {:error, {:invalid_snapshot, {:store_current_mismatch, "key"}}} =
+               Core.restore(decoded.state_machine)
+    end
   end
 
   defp load_fixture(%{tmp_dir: path, tag_name: tag, command_version: version}) do

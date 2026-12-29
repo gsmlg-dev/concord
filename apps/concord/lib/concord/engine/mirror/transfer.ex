@@ -1,7 +1,7 @@
 defmodule Concord.Engine.Mirror.Transfer do
   @moduledoc false
 
-  alias Concord.Engine.Mirror.{Journal, Lineage, Replica}
+  alias Concord.Engine.Mirror.{Checkpoint, Journal, Lineage, Replica}
   alias ViewstampedReplication.Storage.{CheckpointStream, Generation}
 
   @chunk 1_048_576
@@ -101,7 +101,11 @@ defmodule Concord.Engine.Mirror.Transfer do
          {:module, _} <- Code.ensure_loaded(Concord.Txn.Result),
          {:module, _} <- Code.ensure_loaded(Concord.KV.Record),
          {:ok, snapshot} <-
-           Generation.read_stream(temporary(state), state.config.checkpoint_max_bytes),
+           Generation.read_stream(
+             temporary(state),
+             state.config.checkpoint_max_bytes,
+             Checkpoint.row_sharing(state.config)
+           ),
          %{last_op_number: index, cursor: cursor} <- snapshot,
          true <- index == elem(offer.cursor, 0) and cursor == offer.cursor do
       install(state, snapshot)

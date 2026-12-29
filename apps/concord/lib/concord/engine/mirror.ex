@@ -14,6 +14,10 @@ defmodule Concord.Engine.Mirror do
   acknowledgment of that guarantee through the `:assume_single_writer` flag.
   The pair does not implement partition-tolerant quorum or fencing.
 
+  Set `materialized_views: :compact` to omit the legacy store and current
+  ETS mirrors on this replica. The default `:full` preserves both tables.
+  Public reads use Core in either mode. Change this setting on restart.
+
   Applications with external artifacts may configure a replication hook
   module implementing the callbacks below. Rejoin publishes metadata replay
   before checking the current artifacts. While recovery runs, any locally
@@ -174,6 +178,12 @@ defmodule Concord.Engine.Mirror do
       raise ArgumentError, "invalid two-host mirror configuration"
     end
 
+    views = Keyword.get(opts, :materialized_views, :full)
+
+    unless views in [:full, :compact] do
+      raise ArgumentError, "invalid Mirror materialized_views option"
+    end
+
     options = checkpoint_options!(opts)
 
     Map.merge(options, %{
@@ -185,6 +195,7 @@ defmodule Concord.Engine.Mirror do
       path: path,
       bootstrap: bootstrap,
       command_version: command_version,
+      materialized_views: views,
       replication_hook: replication_hook
     })
   end

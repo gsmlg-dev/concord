@@ -139,7 +139,7 @@ defmodule Concord.StateMachine.SnapshotValidator do
   defp validate_current_store_consistency(_store, _current, :legacy), do: :ok
 
   defp validate_current_store_consistency(store, current, :current) do
-    if MapSet.new(Map.keys(store)) == MapSet.new(Map.keys(current)) do
+    if same_keys?(store, current) do
       validate_map_entries(current, fn {key, record} ->
         stored = Map.fetch!(store, key)
         {value, expires_at} = stored_value_and_expiry(stored)
@@ -241,7 +241,7 @@ defmodule Concord.StateMachine.SnapshotValidator do
                :ok
              end
            end),
-         true <- Enum.all?(Map.keys(leases), &(&1 < next_lease_id)) do
+         true <- :maps.fold(fn id, _, valid -> valid and id < next_lease_id end, true, leases) do
       :ok
     else
       false -> {:error, :invalid_next_lease_id}
@@ -276,30 +276,33 @@ defmodule Concord.StateMachine.SnapshotValidator do
            end),
          :ok <-
            validate_map_entries(leases, fn {id, lease} ->
-             validate_map_entries(Map.new(lease.keys, &{&1, true}), fn {key, true} ->
-               case Map.get(current, key) do
-                 %Record{lease_id: ^id} -> :ok
-                 _other -> {:error, {:lease_membership_mismatch, key}}
-               end
-             end)
+             validate_lease_keys(lease.keys, id, current)
            end) do
       :ok
     end
   end
 
-  defp validate_record_lease_membership(key, expected_id, leases) do
-    memberships =
-      leases
-      |> Enum.flat_map(fn {id, lease} -> if key in lease.keys, do: [id], else: [] end)
-      |> Enum.sort()
+  defp validate_lease_keys([], _id, _current), do: :ok
 
-    valid? =
-      case expected_id do
-        nil -> memberships == []
-        id -> Map.has_key?(leases, id) and memberships == [id]
-      end
+  defp validate_lease_keys([key | rest], id, current) do
+    case Map.get(current, key) do
+      %Record{lease_id: ^id} -> validate_lease_keys(rest, id, current)
+      _other -> {:error, {:lease_membership_mismatch, key}}
+    end
+  end
 
-    if valid?, do: :ok, else: {:error, {:lease_membership_mismatch, key}}
+  # The reverse pass checks every lease key against its record, including
+  # stale memberships on unleased records and keys listed by multiple leases.
+  defp validate_record_lease_membership(_key, nil, _leases), do: :ok
+
+  defp validate_record_lease_membership(key, id, leases) do
+    case Map.fetch(leases, id) do
+      {:ok, lease} ->
+        if key in lease.keys, do: :ok, else: {:error, {:lease_membership_mismatch, key}}
+
+      :error ->
+        {:error, {:lease_membership_mismatch, key}}
+    end
   end
 
   defp validate_indexes(indexes, :legacy) do
@@ -323,7 +326,7 @@ defmodule Concord.StateMachine.SnapshotValidator do
   end
 
   defp validate_index_entries(%{indexes: indexes, index_entries: index_entries} = state, mode) do
-    if MapSet.new(Map.keys(indexes)) == MapSet.new(Map.keys(index_entries)) do
+    if same_keys?(indexes, index_entries) do
       with :ok <- validate_index_entry_shapes(index_entries, mode),
            :ok <- validate_index_entry_semantics(state, mode) do
         :ok
@@ -357,11 +360,15 @@ defmodule Concord.StateMachine.SnapshotValidator do
 
   defp validate_index_entry_semantics(_state, :legacy), do: :ok
 
-  defp validate_index_entry_semantics(state, :current) do
-    expected = state.store |> rebuild_index_entries(state.indexes) |> normalize_index_key_lists()
-    actual = normalize_index_key_lists(state.index_entries)
+  # Both maps have already been checked for identical keys. With no extractors
+  # the rebuild would only decompress every stored value and discard it.
+  defp validate_index_entry_semantics(%{indexes: indexes}, :current) when map_size(indexes) == 0,
+    do: :ok
 
-    if index_entries_subset?(actual, expected),
+  defp validate_index_entry_semantics(state, :current) do
+    expected = rebuild_index_entries(state.store, state.indexes)
+
+    if index_entries_subset?(state.index_entries, expected),
       do: :ok,
       else: {:error, :index_entries_mismatch}
   end
@@ -430,30 +437,30 @@ defmodule Concord.StateMachine.SnapshotValidator do
   defp rebuild_index_entries(store, indexes) do
     entries = Map.new(indexes, fn {name, _extractor} -> {name, %{}} end)
 
-    store
-    |> Enum.sort_by(&elem(&1, 0))
-    |> Enum.reduce(entries, fn {key, stored}, acc ->
-      {value, _expires_at} = stored_value_and_expiry(stored)
-      value = Compression.decompress(value)
-
-      Enum.reduce(indexes, acc, fn {name, extractor}, index_entries ->
-        bucket = Map.fetch!(index_entries, name)
-        values = List.wrap(Extractor.extract(extractor, value))
-
-        bucket =
-          Enum.reduce(values, bucket, fn
-            nil, inner -> inner
-            index_value, inner -> Map.update(inner, index_value, [key], &[key | &1])
-          end)
-
-        Map.put(index_entries, name, bucket)
-      end)
-    end)
+    # Only membership is compared, so neither the store nor the index key
+    # lists need to be sorted or copied for normalization.
+    :maps.fold(
+      fn key, stored, acc ->
+        {value, _expires_at} = stored_value_and_expiry(stored)
+        add_index_entries(indexes, acc, key, Compression.decompress(value))
+      end,
+      entries,
+      store
+    )
   end
 
-  defp normalize_index_key_lists(index_entries) do
-    Map.new(index_entries, fn {name, bucket} ->
-      {name, Map.new(bucket, fn {value, keys} -> {value, Enum.sort(keys)} end)}
+  defp add_index_entries(indexes, entries, key, value) do
+    Enum.reduce(indexes, entries, fn {name, extractor}, acc ->
+      bucket = Map.fetch!(acc, name)
+      values = List.wrap(Extractor.extract(extractor, value))
+
+      bucket =
+        Enum.reduce(values, bucket, fn
+          nil, inner -> inner
+          index_value, inner -> Map.update(inner, index_value, [key], &[key | &1])
+        end)
+
+      Map.put(acc, name, bucket)
     end)
   end
 
@@ -470,13 +477,24 @@ defmodule Concord.StateMachine.SnapshotValidator do
     end
   end
 
+  # Equal cardinality plus exact membership avoids two catalog-sized key
+  # lists and sets, while retaining the key-mismatch error before value checks.
+  defp same_keys?(left, right) do
+    map_size(left) == map_size(right) and
+      :maps.fold(fn key, _, same -> same and Map.has_key?(right, key) end, true, left)
+  end
+
   defp validate_map_entries(map, validator) do
-    Enum.reduce_while(map, :ok, fn entry, :ok ->
-      case validator.(entry) do
-        :ok -> {:cont, :ok}
-        {:error, _reason} = error -> {:halt, error}
-      end
-    end)
+    validate_next(:maps.next(:maps.iterator(map)), validator)
+  end
+
+  defp validate_next(:none, _validator), do: :ok
+
+  defp validate_next({key, value, rest}, validator) do
+    case validator.({key, value}) do
+      :ok -> validate_next(:maps.next(rest), validator)
+      {:error, _reason} = error -> error
+    end
   end
 
   defp valid_key_list?(keys) do

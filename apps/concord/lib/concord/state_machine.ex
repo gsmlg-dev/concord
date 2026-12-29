@@ -159,15 +159,25 @@ defmodule Concord.StateMachine do
   # Legacy materialized views are never consulted by Core.apply/3. They
   # preserve existing observability and transitional APIs.
   @doc false
-  def materialize(%State{} = state) do
-    ensure_table(table(:store), [:ordered_set, :named_table])
-    ensure_table(table(:current), [:ordered_set, :named_table])
+  def materialize(%State{} = state), do: materialize(state, :all, :full)
+
+  @doc false
+  def materialize(%State{} = state, changes), do: materialize(state, changes, :full)
+
+  # Mirror's local policy affects only compatibility views. Observer and Sync
+  # still receive the complete Core change set, including every current key.
+  @doc false
+  def materialize(%State{} = state, :all, mode) when mode in [:full, :compact] do
+    if mode == :full do
+      ensure_table(table(:store), [:ordered_set, :named_table])
+      ensure_table(table(:current), [:ordered_set, :named_table])
+      replace_table(table(:store), state.store)
+      replace_table(table(:current), state.current)
+    end
+
     ensure_table(table(:history), [:ordered_set, :named_table])
     ensure_table(table(:leases), [:set, :named_table])
     ensure_table(table(:index_registry), [:set, :named_table])
-
-    replace_table(table(:store), state.store)
-    replace_table(table(:current), state.current)
     replace_table(table(:history), state.history)
     replace_table(table(:leases), state.leases)
 
@@ -195,17 +205,16 @@ defmodule Concord.StateMachine do
     :ok
   end
 
-  @doc false
-  def materialize(%State{} = state, :all), do: materialize(state)
-
-  def materialize(%State{} = state, changes) when is_list(changes) do
-    tables = [:store, :current, :history, :leases, :index_registry]
+  def materialize(%State{} = state, changes, mode)
+      when is_list(changes) and mode in [:full, :compact] do
+    tables = [:history, :leases, :index_registry]
+    tables = if mode == :full, do: [:store, :current | tables], else: tables
 
     if Enum.any?(tables, &(:ets.whereis(table(&1)) == :undefined)) do
-      # Initialization, including a cold adapter invocation, needs complete views.
-      materialize(state)
+      materialize(state, :all, mode)
     else
       changes
+      |> view_changes(mode)
       |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
       |> Enum.each(fn
         {{:index, name}, keys} when is_binary(name) ->
@@ -236,6 +245,11 @@ defmodule Concord.StateMachine do
       :ok
     end
   end
+
+  defp view_changes(changes, :full), do: changes
+
+  defp view_changes(changes, :compact),
+    do: Enum.reject(changes, fn {name, _key} -> name in [:store, :current] end)
 
   defp update_rows(table, entries, keys) do
     Enum.each(keys, fn key ->
@@ -327,6 +341,6 @@ defmodule Concord.StateMachine do
 
   defp replace_table(name, entries) do
     :ets.delete_all_objects(name)
-    Enum.each(entries, fn entry -> :ets.insert(name, entry) end)
+    :maps.foreach(fn key, value -> :ets.insert(name, {key, value}) end, entries)
   end
 end

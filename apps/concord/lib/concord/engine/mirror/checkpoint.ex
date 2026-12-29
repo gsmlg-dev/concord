@@ -4,6 +4,22 @@ defmodule Concord.Engine.Mirror.Checkpoint do
   alias Concord.Engine.Mirror.{Journal, Lineage, Retention}
   alias Concord.StateMachine.Core
 
+  # v4 streams normally decode current before store. Recover the same value
+  # sharing as Core.put_record. The stream reader retains the original row on
+  # any exact mismatch, so normal snapshot validation still sees corruption.
+  def row_sharing(%{materialized_views: :compact}), do: &store_projection/3
+  def row_sharing(_config), do: nil
+
+  defp store_projection(:store, %{representation: :current, current: records}, key)
+       when is_map(records) do
+    case Map.get(records, key) do
+      %{value: value, expires_at: expiry} -> %{value: value, expires_at: expiry}
+      _ -> nil
+    end
+  end
+
+  defp store_projection(_field, _state, _key), do: nil
+
   def schedule(%{checkpoint: true, checkpoint_interval_ms: interval}),
     do: Process.send_after(self(), :checkpoint_timer, interval)
 
