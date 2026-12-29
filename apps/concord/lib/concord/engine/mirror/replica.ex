@@ -4,9 +4,9 @@ defmodule Concord.Engine.Mirror.Replica do
   use GenServer
 
   alias Concord.{CommandEnvelope, CommandSchema, Compression, StateMachine}
-  alias Concord.Engine.Mirror.{Checkpoint, Journal, Lineage, Retention, Transfer}
+  alias Concord.Engine.Mirror.{Checkpoint, Journal, Lineage, Projection, Retention, Transfer}
   alias Concord.StateMachine.Core
-  alias Concord.StateMachine.Core.Context
+  alias Concord.StateMachine.Core.{Catalog, Context}
   alias Concord.StateMachine.Observer
   alias Concord.Sync.Dispatcher
   alias ViewstampedReplication.LogEntry
@@ -26,6 +26,8 @@ defmodule Concord.Engine.Mirror.Replica do
 
   @impl true
   def init(config) do
+    config = Projection.open(config)
+
     case Journal.open(config) do
       {:ok, journal} -> start_replica(config, journal)
       {:error, reason} -> {:stop, reason}
@@ -33,9 +35,9 @@ defmodule Concord.Engine.Mirror.Replica do
   end
 
   defp start_replica(config, journal) do
-    with {:ok, initial} <- restore(journal.snapshot),
+    with {:ok, initial} <- Projection.restore(config, journal.snapshot),
          seed = if(config.checkpoint, do: Retention.attach(initial), else: initial),
-         {:ok, machine} <- replay(journal, seed),
+         {:ok, machine} <- replay(config, journal, seed),
          :ok <- validate_pending(journal, machine),
          :ok <- Transfer.discard_staging(config) do
       project(config, machine, :all)
@@ -63,16 +65,14 @@ defmodule Concord.Engine.Mirror.Replica do
     end
   end
 
-  defp restore(nil), do: {:ok, Core.init()}
-  defp restore(%{state_machine: core}), do: Core.restore(core)
-
-  defp replay(journal, initial) do
+  defp replay(config, journal, initial) do
     first = journal.log.base_op_number + 1
 
     Enum.reduce_while(first..journal.committed//1, {:ok, initial}, fn index, {:ok, machine} ->
       with {:ok, entry} <- Journal.fetch(journal, index),
            :ok <- validate_maintenance(entry, machine) do
-        {:cont, {:ok, evaluate(entry, machine).machine}}
+        pending = evaluate(entry, machine)
+        {:cont, {:ok, Projection.commit(config, machine, pending.machine, pending.changes)}}
       else
         _ -> {:halt, {:error, {:mirror_invalid_replay, index}}}
       end
@@ -82,11 +82,16 @@ defmodule Concord.Engine.Mirror.Replica do
   @doc false
   def install_checkpoint(state, payload, new_lineage) do
     with :ok <- Journal.validate_install(state.journal, payload, new_lineage),
-         {:ok, machine} <- restore(payload),
+         {:ok, machine} <- Projection.restore(state.config, payload),
          true <-
            machine.revision >= state.machine.revision and
              machine.compact_revision >= state.machine.compact_revision,
-         {:ok, journal} <- Journal.install(state.journal, payload, new_lineage) do
+         {:ok, journal} <-
+           Journal.install(
+             state.journal,
+             Map.update!(payload, :state_machine, &Projection.wire/1),
+             new_lineage
+           ) do
       machine = Retention.attach(machine)
       project(state.config, machine, :all)
       :ok = Dispatcher.reset(machine.revision)
@@ -380,7 +385,12 @@ defmodule Concord.Engine.Mirror.Replica do
           mode == :recover and
             publications(state.config.replication_hook, pending, state.machine) != []
 
-        state = %{state | journal: journal, machine: pending.machine}
+        state = %{
+          state
+          | journal: journal,
+            machine:
+              Projection.commit(state.config, state.machine, pending.machine, pending.changes)
+        }
 
         state =
           case mode do
@@ -453,7 +463,8 @@ defmodule Concord.Engine.Mirror.Replica do
        Checkpoint.maybe_start(%{
          state
          | journal: journal,
-           machine: pending.machine,
+           machine:
+             Projection.commit(state.config, state.machine, pending.machine, pending.changes),
            paired_head: paired_head
        })}
     else
@@ -504,14 +515,14 @@ defmodule Concord.Engine.Mirror.Replica do
 
     keys =
       case pending.changes do
-        :all -> Map.keys(current)
+        :all -> Catalog.keys(current)
         changes -> for {:current, key} <- changes, do: key
       end
 
     for key <- keys,
         hook.tracks_key?(key),
-        record = Map.get(current, key),
-        record != Map.get(previous.current, key) do
+        record = Catalog.get(current, key),
+        record != Catalog.get(previous.current, key) do
       {key, Compression.decompress(record.value)}
     end
   end

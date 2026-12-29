@@ -1,7 +1,7 @@
 defmodule Concord.Engine.Mirror.Transfer do
   @moduledoc false
 
-  alias Concord.Engine.Mirror.{Checkpoint, Journal, Lineage, Replica}
+  alias Concord.Engine.Mirror.{Checkpoint, Journal, Lineage, Projection, Replica}
   alias ViewstampedReplication.Storage.{CheckpointStream, Generation}
 
   @chunk 1_048_576
@@ -99,16 +99,8 @@ defmodule Concord.Engine.Mirror.Transfer do
          :ok <- CheckpointStream.verify(temporary(state), offer.bytes, offer.digest),
          :ok <- verify_source(state, offer),
          {:module, _} <- Code.ensure_loaded(Concord.Txn.Result),
-         {:module, _} <- Code.ensure_loaded(Concord.KV.Record),
-         {:ok, snapshot} <-
-           Generation.read_stream(
-             temporary(state),
-             state.config.checkpoint_max_bytes,
-             Checkpoint.row_sharing(state.config)
-           ),
-         %{last_op_number: index, cursor: cursor} <- snapshot,
-         true <- index == elem(offer.cursor, 0) and cursor == offer.cursor do
-      install(state, snapshot)
+         {:module, _} <- Code.ensure_loaded(Concord.KV.Record) do
+      receive_checkpoint(state, offer)
     else
       _ -> reset(state, :mirror_invalid_checkpoint)
     end
@@ -233,6 +225,35 @@ defmodule Concord.Engine.Mirror.Transfer do
 
       {:error, reason} ->
         reset(state, {:mirror_transfer_io, reason})
+    end
+  end
+
+  defp receive_checkpoint(state, offer) do
+    # Keep the serving index intact until the new recovery root is durable.
+    config = Projection.open(state.config)
+    candidate = %{state | config: config}
+
+    with {:ok, %{last_op_number: index, cursor: cursor} = snapshot} <-
+           Generation.read_stream(
+             temporary(state),
+             config.checkpoint_max_bytes,
+             Checkpoint.row_sharing(config)
+           ),
+         true <- index == elem(offer.cursor, 0) and cursor == offer.cursor,
+         {:reply, :ok, _} = success <- install(candidate, snapshot) do
+      :ok = Projection.close(state.config)
+      success
+    else
+      {:stop, _, _, _} = stop ->
+        stop
+
+      {:reply, {:error, reason}, _} ->
+        :ok = Projection.close(config)
+        reset(state, reason)
+
+      _ ->
+        :ok = Projection.close(config)
+        reset(state, :mirror_invalid_checkpoint)
     end
   end
 

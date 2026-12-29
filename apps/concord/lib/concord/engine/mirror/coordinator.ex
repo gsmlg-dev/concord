@@ -293,6 +293,23 @@ defmodule Concord.Engine.Mirror.Coordinator do
 
   defp fault_state(_route), do: :recovering
 
+  # A cold owner cannot finish an available prepare alone. If its peer
+  # is behind, replicate only the already committed prefix first. The next
+  # pass rechecks both sessions and heads before ordinary prepare resolution.
+  # A paired prepare must still follow its separate discard/finalize rules.
+  defp maintain(
+         state,
+         %{
+           local: %{armed: false, pending?: true, paired_origin: nil, head: {index, _, _}},
+           remote: %{head: {peer_index, _, _}}
+         } = route,
+         deadline
+       )
+       when peer_index < index do
+    _ = push_suffix(state.config, route, deadline)
+    state
+  end
+
   defp maintain(state, route, deadline) do
     config = state.config
 

@@ -1,8 +1,9 @@
 defmodule Concord.MirrorCheckpointTest do
   use ExUnit.Case, async: false
 
-  alias Concord.Engine.Mirror.{Checkpoint, Journal, Lineage, Replica}
+  alias Concord.Engine.Mirror.{Checkpoint, Journal, Lineage, Projection, Replica}
   alias Concord.StateMachine.Core
+  alias Concord.StateMachine.Core.Catalog
   alias ViewstampedReplication.Storage.Generation
 
   @moduletag :tmp_dir
@@ -61,6 +62,110 @@ defmodule Concord.MirrorCheckpointTest do
       assert journal.journal_bytes == 0
     end
   end
+
+  for tag <- ["3.2.1", "3.2.2"], version <- [1, 2] do
+    @tag tag_name: tag, command_version: version
+    test "disk migration of #{tag} v#{version} preserves the prepared op and can reopen as maps",
+         context do
+      original = load_fixture(context)
+      config = Map.merge(original, %{catalog_backend: :disk, materialized_views: :compact})
+      assert {:ok, first} = Replica.init(config)
+      assert {:ok, pending} = Journal.prepared(first.journal)
+      assert Catalog.get(first.machine.current, "pending") == nil
+      assert %{rows: 3, live_bytes: n} = Projection.stats(first.config, first.machine)
+      assert n > 0
+      assert {:ok, journal} = Journal.discard_prepared(first.journal)
+
+      assert {:ok, journal} =
+               Journal.put_lineage(journal, Lineage.installed(Journal.head(journal)))
+
+      assert {:ok, journal} = Journal.prepare(journal, pending)
+      assert {:reply, :ok, job} = Checkpoint.request(%{first | journal: journal})
+      assert {:ok, journal} = Journal.commit(job.journal, pending)
+      done = drain(%{job | journal: journal})
+      assert done.journal.log.base_op_number == 4
+      :ok = Projection.close(done.config)
+      assert {:ok, plain} = Replica.init(original)
+      assert plain.machine.current["pending"].value == 42
+      assert {:ok, disk} = Replica.init(config)
+      assert Map.new(Catalog.entries(disk.machine.current)) === plain.machine.current
+      assert disk.machine.requests === plain.machine.requests
+      assert disk.machine.history === plain.machine.history
+      assert disk.machine.revision == 5
+      assert Journal.head(plain.journal) == Journal.head(disk.journal)
+      :ok = Projection.close(disk.config)
+    end
+  end
+
+  test "a checkpoint pins retired rows through replacement, discard and cancellation", %{
+    tmp_dir: path
+  } do
+    config = %{
+      path: path,
+      local: node(),
+      primary: node(),
+      members: [node(), :peer],
+      group: "pinned",
+      peer: :peer,
+      bootstrap: true,
+      command_version: 2,
+      catalog_backend: :disk,
+      materialized_views: :compact,
+      checkpoint: true,
+      checkpoint_ops: 4096,
+      checkpoint_interval_ms: 60_000,
+      checkpoint_bytes: 16_777_216,
+      replication_hook: nil
+    }
+
+    assert {:ok, first} = Replica.init(config)
+
+    assert {:ok, journal} =
+             Journal.put_lineage(first.journal, Lineage.installed(Journal.head(first.journal)))
+
+    active = %{first | journal: journal}
+    {entry, prepared} = prepare(active, "old")
+    assert %{live_bytes: 0} = Projection.stats(prepared.config, prepared.machine)
+    assert {:reply, {:ok, :ok}, old} = request(prepared, {:finish, entry, true})
+    assert {:reply, :ok, cut} = Checkpoint.request(old)
+    {_, discarded} = prepare(cut, "bad")
+    assert {:reply, :ok, clean} = request(discarded, :discard_prepared)
+    {entry, prepared} = prepare(clean, "new")
+    assert {:reply, {:ok, :ok}, committed} = request(prepared, {:finish, entry, true})
+
+    assert %{pinned: true, bytes: bytes, live_bytes: live} =
+             Projection.stats(committed.config, committed.machine)
+
+    assert bytes > live
+    assert Catalog.get(old.machine.current, "key").value == "old"
+    assert Catalog.get(committed.machine.current, "key").value == "new"
+    done = drain(committed)
+    refute Projection.stats(done.config, done.machine).pinned
+
+    assert {:ok, %{state_machine: snapshot}} =
+             Generation.read_stream(done.journal.storage.checkpoint_path)
+
+    assert snapshot.state.current["key"].value == "old"
+    assert {:reply, :ok, cut} = Checkpoint.request(done)
+    assert %{checkpoint_job: nil} = Checkpoint.cancel(cut)
+    refute Projection.stats(done.config, done.machine).pinned
+    :ok = Projection.close(done.config)
+    assert {:ok, restarted} = Replica.init(%{config | bootstrap: false})
+    assert Catalog.get(restarted.machine.current, "key").value == "new"
+    assert restarted.machine.revision == 2
+    :ok = Projection.close(restarted.config)
+  end
+
+  defp prepare(state, value) do
+    op = {:command, {:put, "key", value}, :available}
+
+    assert {:reply, {:ok, entry, false}, next} =
+             request(state, {:prepare, Journal.head(state.journal), op})
+
+    {entry, next}
+  end
+
+  defp request(state, op), do: Replica.handle_call(op, {self(), make_ref()}, state)
 
   @tag tag_name: "3.2.2", command_version: 1
   test "admission protects generation zero and an oversized cut leaves a bootable WAL", context do

@@ -1,6 +1,8 @@
 defmodule Concord.StateMachine.Core.RetentionIndex do
   @moduledoc false
 
+  alias Concord.StateMachine.Core.Catalog
+
   # Rebuildable, in-process indexes. The queue stores one candidate per key
   # ordered by the first compact_revision at which it can be discarded.
   # Always remove oldest first, so a tombstone is never removed before all
@@ -14,7 +16,7 @@ defmodule Concord.StateMachine.Core.RetentionIndex do
       |> build_garbage(machine, :gb_trees.empty())
 
     expires =
-      :maps.fold(
+      Catalog.fold(
         fn
           key, %{expires_at: at}, tree when is_integer(at) ->
             :gb_trees.enter({at, key}, true, tree)
@@ -68,7 +70,14 @@ defmodule Concord.StateMachine.Core.RetentionIndex do
           %{acc | history_bytes: bytes, garbage: requeue(acc.garbage, previous, machine, key)}
 
         {:current, key}, acc ->
-          expires = update_expiry(acc.expires, key, previous.current[key], machine.current[key])
+          expires =
+            update_expiry(
+              acc.expires,
+              key,
+              Catalog.get(previous.current, key),
+              Catalog.get(machine.current, key)
+            )
+
           %{acc | expires: expires, garbage: requeue(acc.garbage, previous, machine, key)}
 
         _, acc ->
@@ -119,7 +128,7 @@ defmodule Concord.StateMachine.Core.RetentionIndex do
         cond do
           record.version == 0 -> {-negative, row}
           not :gb_trees.is_empty(newer) -> {-elem(:gb_trees.largest(newer), 0), row}
-          current = machine.current[key] -> {current.mod_revision, row}
+          current = Catalog.get(machine.current, key) -> {current.mod_revision, row}
           true -> nil
         end
     end

@@ -55,10 +55,10 @@ defmodule Concord.StateMachine.Core.State do
   @moduledoc """
   Complete immutable state of the Concord key-value service.
 
-  The legacy and MVCC representations intentionally coexist while the public
-  command formats are supported. Unlike the former protocol adapter, no service data
-  is stored outside this value. Ordered listing trees and statistics are derived
-  caches, rebuilt at ingress and omitted from snapshots.
+  Legacy and MVCC reads can use separate maps or projections of the same
+  immutable catalog. Adapters keep each referenced row alive for the lifetime
+  of its root. Listing indexes and statistics are rebuilt at ingress and
+  omitted from snapshots.
   """
 
   defstruct store: %{},
@@ -112,15 +112,16 @@ defmodule Concord.StateMachine.Core do
   @moduledoc """
   Protocol-independent deterministic Concord state machine.
 
-  This module owns all authoritative service data. It does not access ETS,
-  clocks, processes, telemetry, storage, or a replication protocol.
+  This module computes logical transitions over immutable inputs. The adapter
+  supplies command time and any immutable catalog reader. It owns persistence,
+  telemetry and the replication protocol.
   """
 
   alias Concord.CommandSchema
   alias Concord.Compression
   alias Concord.Index.Extractor
   alias Concord.KV.Record
-  alias Concord.StateMachine.Core.{Context, RetentionIndex, State}
+  alias Concord.StateMachine.Core.{Catalog, Context, RetentionIndex, State}
   alias Concord.StateMachine.SnapshotValidator
   alias Concord.Txn.Result
 
@@ -325,7 +326,7 @@ defmodule Concord.StateMachine.Core do
         ttl -> now_seconds(context) + ttl
       end
 
-    previous = Map.get(state.current, key)
+    previous = Catalog.get(state.current, key)
     old_value = decompress_record(previous)
     revision = state.revision + 1
     record = Record.next(value, revision, previous, expires_at, opts)
@@ -347,7 +348,7 @@ defmodule Concord.StateMachine.Core do
   end
 
   defp do_apply_legacy(_context, {:put, key, value, expires_at}, state) do
-    previous = Map.get(state.current, key)
+    previous = Catalog.get(state.current, key)
     old_value = legacy_value(state, key)
     revision = state.revision + 1
 
@@ -364,7 +365,7 @@ defmodule Concord.StateMachine.Core do
   end
 
   defp do_apply_legacy(_context, {:delete, key, %{} = opts}, state) do
-    previous = Map.get(state.current, key)
+    previous = Catalog.get(state.current, key)
     old_value = legacy_value(state, key)
 
     if is_nil(old_value) do
@@ -391,7 +392,7 @@ defmodule Concord.StateMachine.Core do
   end
 
   defp do_apply_legacy(_context, {:delete, key}, state) do
-    previous = Map.get(state.current, key)
+    previous = Catalog.get(state.current, key)
     old_value = legacy_value(state, key)
 
     state =
@@ -466,7 +467,7 @@ defmodule Concord.StateMachine.Core do
     now = now_seconds(context)
 
     {state, count} =
-      Enum.reduce(state.store, {state, 0}, fn {key, stored}, {acc, count} ->
+      Enum.reduce(Catalog.entries(state.store), {state, 0}, fn {key, stored}, {acc, count} ->
         case extract_value(stored) do
           {value, expires_at} when not is_nil(expires_at) ->
             if expired?(expires_at, now) do
@@ -578,7 +579,7 @@ defmodule Concord.StateMachine.Core do
       state = %{state | index_entries: Map.put(state.index_entries, name, %{})}
 
       state =
-        Enum.reduce(state.store, state, fn {key, stored}, acc ->
+        Enum.reduce(Catalog.entries(state.store), state, fn {key, stored}, acc ->
           {value, _expires_at} = extract_value(stored)
           update_one_index(acc, name, key, Compression.decompress(value))
         end)
@@ -598,7 +599,7 @@ defmodule Concord.StateMachine.Core do
   end
 
   defp visible_cas_record(state, key, now) do
-    case Map.get(state.current, key) do
+    case Catalog.get(state.current, key) do
       %Record{} = record -> if record.version > 0 and not Record.expired?(record, now), do: record
       nil -> nil
     end
@@ -619,7 +620,7 @@ defmodule Concord.StateMachine.Core do
     if actual == expected do
       case do_apply(context, {:put, key, value, opts}, state) do
         {{:error, _reason} = error, next} -> {error, next}
-        {_result, next} -> {cas_result(true, next, Map.fetch!(next.current, key)), next}
+        {_result, next} -> {cas_result(true, next, Catalog.fetch!(next.current, key)), next}
       end
     else
       {cas_result(false, state, current), state}
@@ -643,7 +644,7 @@ defmodule Concord.StateMachine.Core do
   end
 
   defp do_apply(_context, {:put, key, value, expires_at}, state) do
-    previous = Map.get(state.current, key)
+    previous = Catalog.get(state.current, key)
     old_value = legacy_value(state, key)
     revision = state.revision + 1
 
@@ -661,7 +662,7 @@ defmodule Concord.StateMachine.Core do
   end
 
   defp do_apply(_context, {:delete, key, %{} = opts}, state) do
-    previous = Map.get(state.current, key)
+    previous = Catalog.get(state.current, key)
     old_value = legacy_value(state, key)
 
     if is_nil(old_value) do
@@ -689,7 +690,7 @@ defmodule Concord.StateMachine.Core do
   end
 
   defp do_apply(_context, {:delete, key}, state) do
-    previous = Map.get(state.current, key)
+    previous = Catalog.get(state.current, key)
     old_value = legacy_value(state, key)
 
     state =
@@ -752,7 +753,7 @@ defmodule Concord.StateMachine.Core do
     now = now_seconds(context)
 
     expired_keys =
-      Enum.flat_map(state.store, fn {key, stored} ->
+      Enum.flat_map(Catalog.entries(state.store), fn {key, stored} ->
         case extract_value(stored) do
           {_value, expires_at} when not is_nil(expires_at) ->
             if expired?(expires_at, now), do: [key], else: []
@@ -797,7 +798,7 @@ defmodule Concord.StateMachine.Core do
         {{:error, :batch_too_large}, state}
 
       Enum.all?(keys, &(is_binary(&1) and byte_size(&1) > 0)) ->
-        mutating? = Enum.any?(keys, &Map.has_key?(state.store, &1))
+        mutating? = Enum.any?(keys, &Catalog.has_key?(state.store, &1))
         revision = if mutating?, do: state.revision + 1, else: state.revision
 
         {results, state} =
@@ -819,7 +820,10 @@ defmodule Concord.StateMachine.Core do
 
       Enum.all?(operations, &valid_touch?/1) ->
         now = now_seconds(context)
-        mutating? = Enum.any?(operations, fn {key, _ttl} -> Map.has_key?(state.store, key) end)
+
+        mutating? =
+          Enum.any?(operations, fn {key, _ttl} -> Catalog.has_key?(state.store, key) end)
+
         revision = if mutating?, do: state.revision + 1, else: state.revision
 
         {results, state} =
@@ -865,7 +869,7 @@ defmodule Concord.StateMachine.Core do
 
       state =
         state.store
-        |> Enum.sort_by(&elem(&1, 0))
+        |> sorted_entries()
         |> Enum.reduce(state, fn {key, stored}, acc ->
           {value, _expires_at} = extract_value(stored)
           update_one_index(acc, name, key, Compression.decompress(value))
@@ -965,7 +969,7 @@ defmodule Concord.StateMachine.Core do
 
         {deleted, state} =
           Enum.reduce(lease.keys, {0, state}, fn key, {count, acc} ->
-            case Map.get(acc.current, key) do
+            case Catalog.get(acc.current, key) do
               %Record{version: version} = previous when version > 0 ->
                 old_value = Compression.decompress(previous.value)
 
@@ -1011,7 +1015,7 @@ defmodule Concord.StateMachine.Core do
         ttl -> now_seconds(context) + ttl
       end
 
-    previous = Map.get(state.current, key)
+    previous = Catalog.get(state.current, key)
     old_value = decompress_record(previous)
     revision = state.revision + 1
     record = Record.next(value, revision, previous, expires_at, opts)
@@ -1098,7 +1102,7 @@ defmodule Concord.StateMachine.Core do
   # changed keys. Pin the immutable roots only after both checks, independently
   # of Mirror retention. Snapshots never carry this derived cache.
   defp remember_checked_projection({result, state}, command) do
-    if incremental_command?(command) and map_size(state.store) > 0 and
+    if incremental_command?(command) and Catalog.size(state.store) > 0 and
          map_size(state.leases) == 0 and map_size(state.indexes) == 0 and
          :gb_trees.is_empty(state.statistics.conflicts) do
       statistics = Map.put(state.statistics, :checked_projection, {state.store, state.current})
@@ -1154,10 +1158,10 @@ defmodule Concord.StateMachine.Core do
 
     state =
       state.store
-      |> Enum.sort_by(&elem(&1, 0))
+      |> sorted_entries()
       |> Enum.reduce(state, fn {key, stored}, acc ->
         {value, expires_at} = extract_value(stored)
-        previous = Map.get(acc.current, key)
+        previous = Catalog.get(acc.current, key)
 
         record =
           cond do
@@ -1182,9 +1186,9 @@ defmodule Concord.StateMachine.Core do
 
     state =
       state.current
-      |> Enum.sort_by(&elem(&1, 0))
+      |> sorted_entries()
       |> Enum.reduce(state, fn {key, previous}, acc ->
-        if Map.has_key?(state.store, key) do
+        if Catalog.has_key?(state.store, key) do
           acc
         else
           acc
@@ -1225,22 +1229,43 @@ defmodule Concord.StateMachine.Core do
   # Walk the union without copying every live key into a set. Only an
   # orphan referenced by several leases can still need deduplication.
   defp reduce_representation_keys(state, initial, visit) do
-    acc = :maps.fold(fn key, _, acc -> visit.(key, acc) end, initial, state.store)
-
-    acc =
-      :maps.fold(
-        fn key, _, acc ->
-          if Map.has_key?(state.store, key), do: acc, else: visit.(key, acc)
-        end,
-        acc,
-        state.current
-      )
+    acc = reduce_table_keys(state, initial, visit)
 
     state.leases
     |> Stream.flat_map(fn {_id, lease} -> lease.keys end)
-    |> Stream.reject(&(Map.has_key?(state.store, &1) or Map.has_key?(state.current, &1)))
+    |> Stream.reject(&(Catalog.has_key?(state.store, &1) or Catalog.has_key?(state.current, &1)))
     |> Stream.uniq()
     |> Enum.reduce(acc, visit)
+  end
+
+  # Both catalog projections share the same key set. Walk that root once
+  # without reading any row values until the consistency check below.
+  defp reduce_table_keys(
+         %{current: %Catalog{tree: root}, store: %Catalog{tree: root}},
+         initial,
+         visit
+       ) do
+    root
+    |> :gb_trees.iterator()
+    |> Stream.unfold(fn cursor ->
+      case :gb_trees.next(cursor) do
+        :none -> nil
+        {key, _, rest} -> {key, rest}
+      end
+    end)
+    |> Enum.reduce(initial, visit)
+  end
+
+  defp reduce_table_keys(state, initial, visit) do
+    acc = :maps.fold(fn key, _, acc -> visit.(key, acc) end, initial, state.store)
+
+    :maps.fold(
+      fn key, _, acc ->
+        if Map.has_key?(state.store, key), do: acc, else: visit.(key, acc)
+      end,
+      acc,
+      state.current
+    )
   end
 
   # Statistics are derived at ingress and updated for changed keys at command
@@ -1258,7 +1283,7 @@ defmodule Concord.StateMachine.Core do
 
   defp install_statistics(state, conflicts) do
     memory =
-      :maps.fold(fn key, stored, size -> size + stored_size(key, stored) end, 6, state.store)
+      Catalog.fold(fn key, stored, size -> size + stored_size(key, stored) end, 6, state.store)
 
     %{state | statistics: %{memory: memory, conflicts: conflicts, changes: %{}}}
   end
@@ -1268,7 +1293,7 @@ defmodule Concord.StateMachine.Core do
       Enum.reduce(state.statistics.changes, state.statistics.conflicts, fn {key, true},
                                                                            conflicts ->
         present? =
-          Map.has_key?(state.store, key) or Map.has_key?(state.current, key) or
+          Catalog.has_key?(state.store, key) or Catalog.has_key?(state.current, key) or
             Enum.any?(state.leases, fn {_id, lease} -> key in lease.keys end)
 
         if present? and not representation_key_consistent?(state, key),
@@ -1307,6 +1332,29 @@ defmodule Concord.StateMachine.Core do
 
   defp current_projection_matches?(_record, _value, _expires_at), do: false
 
+  defp representation_key_consistent?(
+         %{
+           current: %Catalog{tree: root} = current,
+           store: %Catalog{tree: root, overrides: overrides},
+           leases: leases
+         },
+         key
+       ) do
+    with %Record{} = record <- Catalog.get(current, key),
+         true <- lease_membership_consistent?(leases, key, record.lease_id) do
+      case Map.fetch(overrides, key) do
+        :error ->
+          true
+
+        {:ok, stored} ->
+          {value, expires_at} = extract_value(stored)
+          current_projection_matches?(record, value, expires_at)
+      end
+    else
+      _other -> false
+    end
+  end
+
   defp representation_key_consistent?(state, key) do
     with {:ok, stored} <- Map.fetch(state.store, key),
          {:ok, %Record{} = record} <- Map.fetch(state.current, key),
@@ -1319,16 +1367,19 @@ defmodule Concord.StateMachine.Core do
     end
   end
 
+  # An unleased key must be absent from every lease. Avoid building and
+  # sorting a temporary membership list for each row during admission.
+  defp lease_membership_consistent?(leases, key, nil) do
+    :maps.fold(fn _, lease, ok -> ok and key not in lease.keys end, true, leases)
+  end
+
   defp lease_membership_consistent?(leases, key, expected_lease_id) do
     memberships =
       leases
       |> Enum.flat_map(fn {id, lease} -> if key in lease.keys, do: [id], else: [] end)
       |> Enum.sort()
 
-    case expected_lease_id do
-      nil -> memberships == []
-      id -> Map.has_key?(leases, id) and memberships == [id]
-    end
+    Map.has_key?(leases, expected_lease_id) and memberships == [expected_lease_id]
   end
 
   defp valid_record_lease?(%Record{lease_id: nil}, _leases), do: true
@@ -1519,7 +1570,7 @@ defmodule Concord.StateMachine.Core do
 
   defp do_query(:get_all, state, now) do
     values =
-      Enum.reduce(state.store, %{}, fn {key, stored}, acc ->
+      Enum.reduce(Catalog.entries(state.store), %{}, fn {key, stored}, acc ->
         {value, expires_at} = extract_value(stored)
         if expired?(expires_at, now), do: acc, else: Map.put(acc, key, value)
       end)
@@ -1529,7 +1580,7 @@ defmodule Concord.StateMachine.Core do
 
   defp do_query(:get_all_with_ttl, state, now) do
     values =
-      Enum.reduce(state.store, %{}, fn {key, stored}, acc ->
+      Enum.reduce(Catalog.entries(state.store), %{}, fn {key, stored}, acc ->
         {value, expires_at} = extract_value(stored)
 
         if expired?(expires_at, now) do
@@ -1564,7 +1615,7 @@ defmodule Concord.StateMachine.Core do
   defp do_query({:prefix_scan, prefix}, state, now) when is_binary(prefix) do
     values =
       state.store
-      |> Enum.filter(fn {key, _} -> String.starts_with?(key, prefix) end)
+      |> matching_entries({:prefix, prefix})
       |> Enum.reduce([], fn {key, stored}, acc ->
         {value, expires_at} = extract_value(stored)
         if expired?(expires_at, now), do: acc, else: [{key, value} | acc]
@@ -1579,7 +1630,7 @@ defmodule Concord.StateMachine.Core do
 
     {:ok,
      %{
-       size: map_size(state.store),
+       size: Catalog.size(state.store),
        memory: state.statistics.memory,
        legacy_indexes: legacy_indexes,
        legacy_state_conflict_count: conflict_count,
@@ -1594,7 +1645,7 @@ defmodule Concord.StateMachine.Core do
     {:ok,
      %{
        version: 2,
-       kv_data: Map.to_list(state.store),
+       kv_data: Catalog.to_list(state.store),
        indexes: state.indexes
      }}
   end
@@ -1617,7 +1668,7 @@ defmodule Concord.StateMachine.Core do
   end
 
   defp do_query({:get_record, key}, state, now) do
-    case Map.get(state.current, key) do
+    case Catalog.get(state.current, key) do
       %Record{} = record ->
         if Record.expired?(record, now), do: {:error, :not_found}, else: {:ok, record}
 
@@ -1630,7 +1681,7 @@ defmodule Concord.StateMachine.Core do
     if revision <= state.compact_revision do
       {:error, {:compacted, state.compact_revision}}
     else
-      case Map.get(state.current, key) do
+      case Catalog.get(state.current, key) do
         %Record{mod_revision: mod_revision} = record when mod_revision <= revision ->
           if Record.tombstone?(record), do: {:error, :not_found}, else: {:ok, record.value}
 
@@ -1665,7 +1716,7 @@ defmodule Concord.StateMachine.Core do
         |> Enum.map(fn {_key, record} -> record end)
 
       current =
-        case Map.get(state.current, key) do
+        case Catalog.get(state.current, key) do
           %Record{mod_revision: revision} = record
           when revision >= from_revision and revision <= to_revision ->
             [record]
@@ -1735,19 +1786,40 @@ defmodule Concord.StateMachine.Core do
 
   @spec snapshot(State.t()) :: {:ok, map()} | {:error, term()}
   def snapshot(%State{} = state) do
-    with :ok <- validate_snapshot_state(state) do
-      {:ok,
-       %{
-         __concord_snapshot_version__: @snapshot_version,
-         state: Map.drop(state, @derived_state_fields)
-       }}
+    with :ok <- validate_snapshot_state(state), do: {:ok, snapshot_fields(state)}
+  end
+
+  @doc false
+  def stream_snapshot(%State{current: %Catalog{}} = state, encode) do
+    case SnapshotValidator.stream_validator(state) do
+      {:ok, check} -> {:ok, encode.(snapshot_fields(state), check)}
+      {:error, reason} -> {:error, {:invalid_snapshot, reason}}
     end
   end
+
+  defp snapshot_fields(state) do
+    %{
+      __concord_snapshot_version__: @snapshot_version,
+      state: Map.drop(state, @derived_state_fields)
+    }
+  end
+
+  # Only the adapter's verified streaming decoder can supply local readers.
+  # Serialized tables must never be interpreted as live catalog handles.
+  @doc false
+  def restore_catalog(%{
+        __concord_snapshot_version__: @snapshot_version,
+        state: %State{representation: :current, store: %Catalog{}, current: %Catalog{}} = state
+      }) do
+    state |> normalize_restored_state() |> validate_and_rebuild()
+  end
+
+  def restore_catalog(_), do: {:error, :invalid_snapshot}
 
   @spec restore(term()) :: {:ok, State.t()} | {:error, term()}
   def restore(%{__concord_snapshot_version__: @snapshot_version, state: %State{} = state}) do
     state = normalize_restored_state(state)
-    validate_and_rebuild(state)
+    restore_external(state)
   end
 
   def restore(%{__concord_snapshot_version__: @snapshot_version}),
@@ -1763,6 +1835,7 @@ defmodule Concord.StateMachine.Core do
   def restore(entries) when is_list(entries) do
     with {:ok, store} <- entries_to_map_checked(entries),
          state = %{init() | store: store, representation: :legacy},
+         :ok <- external_tables(state),
          :ok <- validate_legacy_v4_state(state) do
       {:ok, rebuild_derived_state(state)}
     else
@@ -1773,14 +1846,14 @@ defmodule Concord.StateMachine.Core do
 
   def restore(%State{} = state) do
     state = normalize_restored_state(state)
-    validate_and_rebuild(state)
+    restore_external(state)
   end
 
   def restore(data) when is_map(data) do
     if complete_plain_state_map?(data) do
       representation = Map.get(data, :representation, :legacy)
       state = struct(State, Map.put(data, :representation, representation))
-      validate_and_rebuild(state)
+      restore_external(state)
     else
       {:error, :invalid_snapshot}
     end
@@ -1789,6 +1862,14 @@ defmodule Concord.StateMachine.Core do
   end
 
   def restore(_snapshot), do: {:error, :invalid_snapshot}
+
+  defp restore_external(state) do
+    with :ok <- external_tables(state), do: validate_and_rebuild(state)
+  end
+
+  defp external_tables(%{store: %Catalog{}}), do: {:error, :invalid_snapshot}
+  defp external_tables(%{current: %Catalog{}}), do: {:error, :invalid_snapshot}
+  defp external_tables(_), do: :ok
 
   # Strict validation has already proved exact store/current agreement
   # and both directions of lease membership. Never trust persisted caches
@@ -1865,6 +1946,7 @@ defmodule Concord.StateMachine.Core do
              representation: Map.get(data, :representation, :legacy)
            })
            |> then(&struct(State, &1)),
+         :ok <- external_tables(state),
          :ok <- validate_legacy_v4_state(state) do
       {:ok, rebuild_derived_state(state)}
     else
@@ -1972,11 +2054,9 @@ defmodule Concord.StateMachine.Core do
   defp rebuild_derived_state(state),
     do: state |> rebuild_listing_indexes() |> rebuild_statistics()
 
-  # These ordered lookup structures are derived solely from authoritative maps.
-  # They are rebuilt at ingress, never on reads, and omitted from v4 snapshots.
+  # Catalog projections already share their listing tree. Map-based snapshots
+  # rebuild this derived index once at ingress.
   defp rebuild_listing_indexes(state) do
-    current_keys = state.current |> Map.keys() |> Enum.sort() |> Enum.map(&{&1, true})
-
     history_keys =
       state.history
       |> Enum.group_by(fn {{key, _revision}, _record} -> key end, fn
@@ -1987,7 +2067,7 @@ defmodule Concord.StateMachine.Core do
 
     %{
       state
-      | current_keys: :gb_trees.from_orddict(current_keys),
+      | current_keys: Catalog.listing_tree(state.current),
         history_keys: :gb_trees.from_orddict(history_keys)
     }
   end
@@ -2061,7 +2141,7 @@ defmodule Concord.StateMachine.Core do
   defp expired?(expires_at, now), do: now > expires_at
 
   defp fetch_legacy(state, key) do
-    case Map.fetch(state.store, key) do
+    case Catalog.fetch(state.store, key) do
       {:ok, stored} ->
         {value, expires_at} = extract_value(stored)
         {:ok, value, expires_at}
@@ -2087,7 +2167,7 @@ defmodule Concord.StateMachine.Core do
 
   defp put_stored(state, key, stored) do
     previous_size =
-      case Map.fetch(state.store, key) do
+      case Catalog.fetch(state.store, key) do
         {:ok, previous} -> stored_size(key, previous)
         :error -> 0
       end
@@ -2097,21 +2177,21 @@ defmodule Concord.StateMachine.Core do
       | memory: state.statistics.memory + stored_size(key, stored) - previous_size
     }
 
-    %{state | store: Map.put(state.store, key, stored), statistics: statistics}
+    %{state | store: Catalog.put_store(state.store, key, stored), statistics: statistics}
     |> mark_statistics_key(key)
     |> track_change(:store, key)
   end
 
   defp delete_stored(state, key) do
     previous_size =
-      case Map.fetch(state.store, key) do
+      case Catalog.fetch(state.store, key) do
         {:ok, previous} -> stored_size(key, previous)
         :error -> 0
       end
 
     statistics = %{state.statistics | memory: state.statistics.memory - previous_size}
 
-    %{state | store: Map.delete(state.store, key), statistics: statistics}
+    %{state | store: Catalog.delete_store(state.store, key), statistics: statistics}
     |> mark_statistics_key(key)
     |> track_change(:store, key)
   end
@@ -2122,7 +2202,7 @@ defmodule Concord.StateMachine.Core do
     do: :erlang.external_size(key) + :erlang.external_size(stored) - 2
 
   defp put_current_at_revision(state, key, value, expires_at, revision) do
-    previous = Map.get(state.current, key)
+    previous = Catalog.get(state.current, key)
     old_value = legacy_value(state, key)
     record = Record.next(value, revision, previous, expires_at)
 
@@ -2135,7 +2215,7 @@ defmodule Concord.StateMachine.Core do
   end
 
   defp touch_current_at_revision(state, key, value, expires_at, revision) do
-    previous = Map.get(state.current, key)
+    previous = Catalog.get(state.current, key)
 
     record =
       case previous do
@@ -2152,7 +2232,7 @@ defmodule Concord.StateMachine.Core do
   defp delete_current_at_revision(state, key, revision) do
     case fetch_legacy(state, key) do
       {:ok, value, _expires_at} ->
-        previous = Map.get(state.current, key)
+        previous = Catalog.get(state.current, key)
 
         state
         |> save_previous_before_revision(key, previous, revision)
@@ -2173,6 +2253,15 @@ defmodule Concord.StateMachine.Core do
     if record.mod_revision < revision, do: save_previous(state, key, record), else: state
   end
 
+  # The shared root must still point at the previous row when calculating
+  # the legacy projection's byte delta. Only then replace both views.
+  defp put_record(%{current: %Catalog{}} = state, key, %Record{} = record) do
+    state
+    |> put_stored(key, %{value: record.value, expires_at: record.expires_at})
+    |> Catalog.put_record(key, record)
+    |> track_change(:current, key)
+  end
+
   defp put_record(state, key, %Record{} = record) do
     %{
       state
@@ -2180,6 +2269,13 @@ defmodule Concord.StateMachine.Core do
         current_keys: :gb_trees.enter(key, true, state.current_keys)
     }
     |> put_stored(key, %{value: record.value, expires_at: record.expires_at})
+    |> track_change(:current, key)
+  end
+
+  defp delete_key(%{current: %Catalog{}} = state, key) do
+    state
+    |> delete_stored(key)
+    |> Catalog.delete_record(key)
     |> track_change(:current, key)
   end
 
@@ -2317,11 +2413,16 @@ defmodule Concord.StateMachine.Core do
     Map.update(index, value, [key], fn keys -> if key in keys, do: keys, else: [key | keys] end)
   end
 
+  # A catalog already streams rows in key order. Sorting it would hydrate
+  # every record at once during a reindex or legacy reconciliation.
+  defp sorted_entries(%Catalog{} = table), do: Catalog.entries(table)
+  defp sorted_entries(table), do: Enum.sort_by(table, &elem(&1, 0))
+
   defp rebuild_indexes(state) do
     entries = Map.new(state.indexes, fn {name, _extractor} -> {name, %{}} end)
     state = %{state | index_entries: entries}
 
-    Enum.reduce(state.store, state, fn {key, stored}, acc ->
+    Enum.reduce(Catalog.entries(state.store), state, fn {key, stored}, acc ->
       {value, _expires_at} = extract_value(stored)
       update_indexes(acc, key, nil, Compression.decompress(value))
     end)
@@ -2333,7 +2434,7 @@ defmodule Concord.StateMachine.Core do
 
     state =
       state.store
-      |> Enum.sort_by(&elem(&1, 0))
+      |> sorted_entries()
       |> Enum.reduce(state, fn {key, stored}, acc ->
         {value, _expires_at} = extract_value(stored)
         update_indexes(acc, key, nil, Compression.decompress(value))
@@ -2352,7 +2453,7 @@ defmodule Concord.StateMachine.Core do
 
     leases =
       state.current
-      |> Enum.sort_by(&elem(&1, 0))
+      |> sorted_entries()
       |> Enum.reduce(leases, fn
         {_key, %Record{lease_id: nil}}, acc ->
           acc
@@ -2417,6 +2518,25 @@ defmodule Concord.StateMachine.Core do
   defp selector_match?({:prefix, prefix}, key), do: String.starts_with?(key, prefix)
   defp selector_match?({:range, start_key, end_key}, key), do: key >= start_key and key < end_key
 
+  # Seek using the key tree first. Rows beyond the selected interval must
+  # never reach the catalog reader, even to find the end of the interval.
+  defp matching_keys(%Catalog{tree: tree}, selector) do
+    Stream.unfold(:gb_trees.iterator_from(selector_start(selector), tree), fn iterator ->
+      case :gb_trees.next(iterator) do
+        :none -> nil
+        {key, _, next} -> if selector_match?(selector, key), do: {key, next}
+      end
+    end)
+  end
+
+  defp matching_entries(%Catalog{} = table, selector) do
+    table |> matching_keys(selector) |> Stream.map(&{&1, Catalog.fetch!(table, &1)})
+  end
+
+  defp matching_entries(table, selector) do
+    Stream.filter(table, fn {key, _} -> selector_match?(selector, key) end)
+  end
+
   defp find_record_at_revision(state, key, target_revision) do
     case historical_record(state, key, target_revision) do
       nil ->
@@ -2437,11 +2557,11 @@ defmodule Concord.StateMachine.Core do
     end
   end
 
-  defp listing_record(state, key, nil), do: Map.get(state.current, key)
+  defp listing_record(state, key, nil), do: Catalog.get(state.current, key)
 
   defp listing_record(state, key, revision) do
     current =
-      case Map.get(state.current, key) do
+      case Catalog.get(state.current, key) do
         %Record{mod_revision: modified} = record when modified <= revision -> record
         _newer_or_absent -> nil
       end
@@ -2573,7 +2693,7 @@ defmodule Concord.StateMachine.Core do
 
   defp eval_compare({:exists, key, operation, expected}, state, now) do
     exists =
-      case Map.get(state.current, key) do
+      case Catalog.get(state.current, key) do
         %Record{} = record -> not Record.expired?(record, now) and record.version > 0
         _ -> false
       end
@@ -2603,7 +2723,7 @@ defmodule Concord.StateMachine.Core do
 
   defp eval_compare({:ttl, key, operation, expected}, state, now) do
     ttl =
-      case Map.get(state.current, key) do
+      case Catalog.get(state.current, key) do
         %Record{} = record ->
           cond do
             Record.expired?(record, now) -> 0
@@ -2621,7 +2741,7 @@ defmodule Concord.StateMachine.Core do
   defp eval_compare(_compare, _state, _now), do: false
 
   defp record_field(state, key, now, field, default) do
-    case Map.get(state.current, key) do
+    case Catalog.get(state.current, key) do
       %Record{} = record ->
         if Record.expired?(record, now) or record.version == 0,
           do: default,
@@ -2653,7 +2773,7 @@ defmodule Concord.StateMachine.Core do
   end
 
   defp execute_txn_legacy({:put, key, value, opts}, state, revision, context) do
-    previous = Map.get(state.current, key)
+    previous = Catalog.get(state.current, key)
     old_value = decompress_record(previous)
 
     expires_at =
@@ -2682,7 +2802,7 @@ defmodule Concord.StateMachine.Core do
 
     {previous_records, state} =
       Enum.reduce(keys, {[], state}, fn key, {records, acc} ->
-        case Map.get(acc.current, key) do
+        case Catalog.get(acc.current, key) do
           %Record{version: version} = previous when version > 0 ->
             old_value = Compression.decompress(previous.value)
 
@@ -2720,7 +2840,7 @@ defmodule Concord.StateMachine.Core do
   end
 
   defp execute_txn({:put, key, value, opts}, state, revision, context) do
-    previous = Map.get(state.current, key)
+    previous = Catalog.get(state.current, key)
     old_value = decompress_record(previous)
 
     expires_at =
@@ -2754,7 +2874,7 @@ defmodule Concord.StateMachine.Core do
 
     {previous_records, state} =
       Enum.reduce(keys, {[], state}, fn key, {records, acc} ->
-        case Map.get(acc.current, key) do
+        case Catalog.get(acc.current, key) do
           %Record{version: version} = previous when version > 0 ->
             old_value = Compression.decompress(previous.value)
 
@@ -2790,12 +2910,15 @@ defmodule Concord.StateMachine.Core do
 
   # Legacy nonbinary selectors retain == matching, including both 1 and 1.0.
   defp txn_delete_keys({:key, key}, current) when is_binary(key) do
-    if Map.has_key?(current, key), do: [key], else: []
+    if Catalog.has_key?(current, key), do: [key], else: []
   end
+
+  defp txn_delete_keys(selector, %Catalog{} = current),
+    do: current |> matching_keys(selector) |> Enum.to_list()
 
   defp txn_delete_keys(selector, current) do
     current
-    |> Map.keys()
+    |> Catalog.keys()
     |> Enum.filter(&selector_match?(selector, &1))
   end
 
@@ -2803,7 +2926,7 @@ defmodule Concord.StateMachine.Core do
     now = now_seconds(context)
 
     records =
-      case Map.get(state.current, key) do
+      case Catalog.get(state.current, key) do
         %Record{} = record ->
           if Record.expired?(record, now) or record.version == 0, do: [], else: [record]
 
@@ -2814,12 +2937,37 @@ defmodule Concord.StateMachine.Core do
     {{:get, selector, %{kvs: records, count: length(records)}}, state}
   end
 
+  # Transaction ranges order by revision, then by key. Seek in key order
+  # but keep only the first limit records in the requested logical order.
+  defp execute_txn_get(selector, opts, %{current: %Catalog{} = table} = state, context, :current) do
+    now = now_seconds(context)
+    limit = Map.get(opts, :limit, 1000)
+
+    records =
+      table
+      |> matching_entries(selector)
+      |> Stream.reject(fn {_key, record} ->
+        Record.expired?(record, now) or record.version == 0
+      end)
+      |> Enum.reduce(:gb_trees.empty(), fn {key, record}, acc ->
+        ranked = :gb_trees.insert({record.mod_revision, key}, record, acc)
+
+        if :gb_trees.size(ranked) > limit,
+          do: elem(:gb_trees.take_largest(ranked), 2),
+          else: ranked
+      end)
+      |> :gb_trees.values()
+
+    {{:get, selector, %{kvs: records, count: length(records)}}, state}
+  end
+
   defp execute_txn_get(selector, opts, state, context, representation) do
     now = now_seconds(context)
     limit = Map.get(opts, :limit, 1000)
 
     records =
       state.current
+      |> Catalog.entries()
       |> Enum.filter(fn {key, record} ->
         selector_match?(selector, key) and not Record.expired?(record, now) and record.version > 0
       end)
@@ -2841,7 +2989,7 @@ defmodule Concord.StateMachine.Core do
   defp execute_txn_touch(key, ttl, state, revision, context) do
     now = now_seconds(context)
 
-    case Map.get(state.current, key) do
+    case Catalog.get(state.current, key) do
       %Record{} = record ->
         if Record.expired?(record, now) or record.version == 0 do
           {{:touch, key, %{ttl: :not_found}}, state}
@@ -2864,7 +3012,7 @@ defmodule Concord.StateMachine.Core do
   defp execute_txn_touch_legacy(key, ttl, state, revision, context) do
     now = now_seconds(context)
 
-    case Map.get(state.current, key) do
+    case Catalog.get(state.current, key) do
       %Record{} = record ->
         if Record.expired?(record, now) or record.version == 0 do
           {{:touch, key, %{ttl: :not_found}}, state}

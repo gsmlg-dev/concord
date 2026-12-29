@@ -4,7 +4,7 @@ defmodule Concord.StateMachine.SnapshotValidator do
   alias Concord.Compression
   alias Concord.Index.Extractor
   alias Concord.KV.Record
-  alias Concord.StateMachine.Core.State
+  alias Concord.StateMachine.Core.{Catalog, State}
   alias Concord.Txn.Result
   alias Concord.Validation
 
@@ -56,12 +56,26 @@ defmodule Concord.StateMachine.SnapshotValidator do
   @spec validate_legacy_v4(term()) :: :ok | {:error, term()}
   def validate_legacy_v4(state), do: validate(state, :legacy)
 
-  defp validate(%{__struct__: State} = state, mode) do
+  # For a frozen ordered root, run the exact same record checks as part
+  # of the bounded writer steps. No snapshot can publish until every row
+  # has passed. Reverse lease links and all non-row fields are checked here.
+  @doc false
+  def stream_validator(
+        %State{representation: :current, current: %Catalog{}, store: %Catalog{}} = state
+      ) do
+    with :ok <- validate(state, :current, :deferred) do
+      revision = state.revision
+      leases = state.leases
+      {:ok, &validate_catalog_row(&1, &2, revision, leases)}
+    end
+  end
+
+  defp validate(state, mode), do: validate(state, mode, :eager)
+
+  defp validate(%{__struct__: State} = state, mode, rows) do
     with :ok <- require_fields(state, @state_fields, :state),
          :ok <- validate_top_level_fields(state),
-         :ok <- validate_store(state.store),
-         :ok <- validate_current(state.current, state.revision, mode),
-         :ok <- validate_current_store_consistency(state.store, state.current, mode),
+         :ok <- validate_tables(state, mode, rows),
          :ok <- validate_history(state.history, state.revision, mode),
          :ok <- validate_leases(state.leases, state.next_lease_id, state.revision, mode),
          :ok <- validate_lease_relations(state.current, state.leases, mode),
@@ -76,7 +90,7 @@ defmodule Concord.StateMachine.SnapshotValidator do
     _kind, _reason -> {:error, :invalid_state}
   end
 
-  defp validate(_state, _mode), do: {:error, :invalid_state}
+  defp validate(_state, _mode, _rows), do: {:error, :invalid_state}
 
   defp validate_top_level_fields(state) do
     map_fields = [
@@ -116,6 +130,55 @@ defmodule Concord.StateMachine.SnapshotValidator do
     end
   end
 
+  # The stream builder checks every store key and keeps every row that
+  # differs from the projection. Equal roots prove both key sets, and only
+  # the exceptional wire forms still require a value/expiry comparison.
+  defp validate_tables(
+         %{
+           current: %Catalog{tree: root, reader: reader, field: :current} = current,
+           store: %Catalog{tree: root, reader: reader, field: :store, overrides: overrides},
+           revision: revision,
+           leases: leases
+         },
+         :current,
+         rows
+       ) do
+    with :ok <-
+           validate_map_entries(overrides, fn {key, stored} ->
+             validate_projection(key, stored, Catalog.get(current, key))
+           end) do
+      validate_catalog_rows(rows, current, revision, leases)
+    end
+  end
+
+  defp validate_tables(%{current: %Catalog{}}, _, _), do: {:error, :invalid_state_maps}
+  defp validate_tables(%{store: %Catalog{}}, _, _), do: {:error, :invalid_state_maps}
+
+  defp validate_tables(state, mode, :eager) do
+    with :ok <- validate_store(state.store),
+         :ok <- validate_current(state.current, state.revision, mode),
+         do: validate_current_store_consistency(state.store, state.current, mode)
+  end
+
+  defp validate_catalog_rows(:deferred, _, _, _), do: :ok
+
+  defp validate_catalog_rows(:eager, current, revision, leases) do
+    Enum.reduce_while(Catalog.entries(current), :ok, fn {key, record}, _ ->
+      case validate_catalog_row(key, record, revision, leases) do
+        :ok -> {:cont, :ok}
+        error -> {:halt, error}
+      end
+    end)
+  end
+
+  defp validate_catalog_row(key, record, revision, leases) when is_binary(key) and key != "" do
+    with :ok <- validate_record(record, :live),
+         :ok <- validate_revision_bound(record.mod_revision, revision, :current),
+         do: validate_record_lease_membership(key, record.lease_id, leases)
+  end
+
+  defp validate_catalog_row(key, _, _, _), do: {:error, {:invalid_current_key, key}}
+
   defp validate_store(store) do
     validate_map_entries(store, fn
       {key, _value} when is_binary(key) and byte_size(key) > 0 -> :ok
@@ -141,18 +204,19 @@ defmodule Concord.StateMachine.SnapshotValidator do
   defp validate_current_store_consistency(store, current, :current) do
     if same_keys?(store, current) do
       validate_map_entries(current, fn {key, record} ->
-        stored = Map.fetch!(store, key)
-        {value, expires_at} = stored_value_and_expiry(stored)
-
-        if value === record.value and expires_at === record.expires_at do
-          :ok
-        else
-          {:error, {:store_current_mismatch, key}}
-        end
+        validate_projection(key, Map.fetch!(store, key), record)
       end)
     else
       {:error, :store_current_key_mismatch}
     end
+  end
+
+  defp validate_projection(key, stored, record) do
+    {value, expires_at} = stored_value_and_expiry(stored)
+
+    if match?(%Record{value: ^value, expires_at: ^expires_at}, record),
+      do: :ok,
+      else: {:error, {:store_current_mismatch, key}}
   end
 
   defp stored_value_and_expiry(%{__struct__: Record} = record),
@@ -269,6 +333,12 @@ defmodule Concord.StateMachine.SnapshotValidator do
 
   defp validate_lease_relations(_current, _leases, :legacy), do: :ok
 
+  defp validate_lease_relations(%Catalog{} = current, leases, :current) do
+    validate_map_entries(leases, fn {id, lease} ->
+      validate_lease_keys(lease.keys, id, current)
+    end)
+  end
+
   defp validate_lease_relations(current, leases, :current) do
     with :ok <-
            validate_map_entries(current, fn {key, record} ->
@@ -285,7 +355,7 @@ defmodule Concord.StateMachine.SnapshotValidator do
   defp validate_lease_keys([], _id, _current), do: :ok
 
   defp validate_lease_keys([key | rest], id, current) do
-    case Map.get(current, key) do
+    case Catalog.get(current, key) do
       %Record{lease_id: ^id} -> validate_lease_keys(rest, id, current)
       _other -> {:error, {:lease_membership_mismatch, key}}
     end
@@ -439,7 +509,7 @@ defmodule Concord.StateMachine.SnapshotValidator do
 
     # Only membership is compared, so neither the store nor the index key
     # lists need to be sorted or copied for normalization.
-    :maps.fold(
+    Catalog.fold(
       fn key, stored, acc ->
         {value, _expires_at} = stored_value_and_expiry(stored)
         add_index_entries(indexes, acc, key, Compression.decompress(value))

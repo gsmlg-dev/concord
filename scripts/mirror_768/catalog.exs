@@ -1,9 +1,10 @@
 # Issue #132. Run each mode in its own disposable cgroup and VM.
 # MIRROR_VIEWS=compact elixir -pa '_build/test/lib/*/ebin' scripts/mirror_768/catalog.exs
 defmodule MirrorCatalog do
-  alias Concord.Engine.Mirror.{Checkpoint, Retention}
+  alias Concord.Engine.Mirror.{Checkpoint, Projection, Retention}
   alias Concord.StateMachine
   alias Concord.StateMachine.Core
+  alias Concord.StateMachine.Core.Catalog
   alias ViewstampedReplication.Storage.CheckpointStream
 
   @batch 100
@@ -19,6 +20,8 @@ defmodule MirrorCatalog do
       case System.fetch_env!("MIRROR_VIEWS") do
         "full" -> :full
         "compact" -> :compact
+        "ordered" -> :ordered
+        "disk" -> :disk
       end
 
     if limit = System.get_env("MIRROR_LIMIT_MIB") do
@@ -62,15 +65,25 @@ defmodule MirrorCatalog do
     end
   end
 
+  defp config(path, mode) do
+    Projection.open(%{
+      path: path,
+      materialized_views: if(mode == :full, do: :full, else: :compact),
+      catalog_backend: if(mode in [:ordered, :disk], do: mode, else: :maps)
+    })
+  end
+
   defp write(path, count, mode) do
-    initial = Retention.attach(Core.init())
-    :ok = StateMachine.materialize(initial, :all, mode)
+    config = config(path, mode)
+    {:ok, machine} = Projection.restore(config, nil)
+    initial = Retention.attach(machine)
+    :ok = StateMachine.materialize(initial, :all, config.materialized_views)
     start = System.monotonic_time(:microsecond)
 
     final =
       Enum.reduce(1..count//@batch, initial, fn first, state ->
         last = min(first + @batch - 1, count)
-        next = insert(state, first, last, mode)
+        next = insert(state, first, last, config)
 
         if rem(last, 25_000) == 0 or last == count do
           check(next, mode, last)
@@ -81,9 +94,13 @@ defmodule MirrorCatalog do
       end)
 
     start = System.monotonic_time(:microsecond)
-    {:ok, snapshot} = Core.snapshot(final)
+    {:ok, snapshot} = Projection.snapshot(final)
     sample(:snapshot, count, start)
-    IO.puts("snapshot_external_bytes=#{:erlang.external_size(snapshot)}")
+
+    if config.catalog_backend == :maps,
+      do: IO.puts("snapshot_external_bytes=#{:erlang.external_size(snapshot)}")
+
+    IO.inspect(Projection.stats(config, final), label: "catalog")
 
     start = System.monotonic_time(:microsecond)
     logical = %{state_machine: snapshot, last_op_number: final.command_count}
@@ -95,12 +112,13 @@ defmodule MirrorCatalog do
 
   defp restore(path, count, mode) do
     start = System.monotonic_time(:microsecond)
-    share = Checkpoint.row_sharing(%{materialized_views: mode})
+    config = config(path, mode)
+    share = Checkpoint.row_sharing(config)
     {:ok, %{state_machine: snapshot}} = CheckpointStream.read(path, @limit, [:safe], share)
     sample(:stream_read, count, start)
-    {:ok, restored} = Core.restore(snapshot)
+    {:ok, restored} = Projection.restore(config, %{state_machine: snapshot})
     machine = Retention.attach(restored)
-    :ok = StateMachine.materialize(machine, :all, mode)
+    :ok = StateMachine.materialize(machine, :all, config.materialized_views)
     check(machine, mode, count)
     sample(:process_restore, count, start)
 
@@ -109,7 +127,7 @@ defmodule MirrorCatalog do
     sample(:readback, count, start)
   end
 
-  defp insert(state, first, last, mode) do
+  defp insert(state, first, last, config) do
     context = context(state.command_count + 1)
 
     ops =
@@ -124,8 +142,8 @@ defmodule MirrorCatalog do
       Core.apply_with_changes(1, context, {:txn, spec}, state)
 
     :ok = Retention.admit(state, next, %{})
-    :ok = StateMachine.materialize(next, changes, mode)
-    next
+    :ok = StateMachine.materialize(next, changes, config.materialized_views)
+    Projection.commit(config, state, next, changes)
   end
 
   defp context(n) do
@@ -152,8 +170,8 @@ defmodule MirrorCatalog do
   end
 
   defp check(machine, mode, rows) do
-    ^rows = map_size(machine.current)
-    ^rows = map_size(machine.store)
+    ^rows = Catalog.size(machine.current)
+    ^rows = Catalog.size(machine.store)
     0 = map_size(machine.history)
     0 = map_size(machine.requests)
     expected = if mode == :full, do: rows, else: :undefined

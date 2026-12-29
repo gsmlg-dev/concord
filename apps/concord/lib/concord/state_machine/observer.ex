@@ -2,7 +2,7 @@ defmodule Concord.StateMachine.Observer do
   @moduledoc false
 
   alias Concord.StateMachine.Core
-  alias Concord.StateMachine.Core.Context
+  alias Concord.StateMachine.Core.{Catalog, Context}
   alias Concord.Sync.{Dispatcher, Event}
 
   @spec committed(Context.t(), term(), Core.State.t(), Core.State.t(), term()) :: :ok
@@ -31,8 +31,8 @@ defmodule Concord.StateMachine.Observer do
       |> Enum.uniq()
       |> Enum.sort()
       |> Enum.reduce([], fn key, events ->
-        previous_record = Map.get(previous.current, key)
-        current_record = Map.get(current.current, key)
+        previous_record = Catalog.get(previous.current, key)
+        current_record = Catalog.get(current.current, key)
 
         if previous_record == current_record do
           events
@@ -51,7 +51,7 @@ defmodule Concord.StateMachine.Observer do
   end
 
   defp changed_keys(:all, previous, current),
-    do: Map.keys(previous.current) ++ Map.keys(current.current)
+    do: Catalog.keys(previous.current) ++ Catalog.keys(current.current)
 
   defp changed_keys(changes, _previous, _current) do
     for {:current, key} <- changes, do: key

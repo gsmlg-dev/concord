@@ -30,7 +30,7 @@ Use a fresh VM per mode. From the compiled umbrella root, run the synthetic crea
 
 ```bash
 export ERL_FLAGS='+S 2:2 +SDcpu 1 +SDio 1'
-for mode in full compact; do
+for mode in full compact ordered disk; do
   MIRROR_VIEWS=$mode MIRROR_ROWS=285840 elixir -pa '_build/test/lib/*/ebin' scripts/mirror_768/catalog.exs
 done
 ```
@@ -39,6 +39,16 @@ Set `MIRROR_LIMIT_MIB` to require an externally configured cgroup v2 limit, a re
 
 CI additionally measures the full compact catalog at 768 MiB with the experimental VM flag `+MMmcs 0` to isolate the cost of cached memory segments. A kernel OOM in this diagnostic is reported as a blocked capacity result in the job summary. Read that result separately from the required A/B checks. The diagnostic does not change runtime defaults or establish ESS headroom.
 
-The script records the write phase, Core snapshot validation, stream encoding, decoding, process restore and full readback. It checks all values and modification revisions and verifies the stream digest. Compare digests across modes on the same runtime. The writer exits before recovery. Both processes share the VM, page cache and cumulative peaks. Restore timing includes decoding and derived indexes. RSS and cgroup totals include overlapping costs. Do not sum them with ETS or BEAM bytes.
+The script records the write phase, Core snapshot validation, stream encoding, decoding, process restore and full readback. It checks all values and modification revisions and verifies the stream digest. Compare digests within each order on the same runtime. Full and compact use map order. Ordered and disk use sorted keys, with the same v1 format. The writer exits before recovery. Both processes share the VM, page cache and cumulative peaks. Restore timing includes decoding and derived indexes. RSS and cgroup totals include overlapping costs. Do not sum them with ETS or BEAM bytes.
 
 This experiment omits WAL, background workers, ESS and peer traffic. It cannot certify a cold VM restart, catch-up or the NAS migration. Keep the two-node resource test, failover suite and downstream ESS workload separate.
+
+## Disk catalog and two-node acceptance
+
+The catalog CI job also measures 285,840 rows with `+MMmcs 0` in independent no-swap cgroups. Ordered mode uses a 1,536 MiB diagnostic limit. Disk mode must finish at 512 MiB. Both must produce identical stream digests and restore every value and modification revision. The snapshot sample for these two modes covers setup. Row validation is included in the stream write time.
+
+Run `bash scripts/mirror_768/pair.sh` from the compiled root on a disposable Linux host with systemd, cgroup v2 and permission to start transient units. Use a disk-backed runner temporary directory and allow several GiB of space. The script creates a unique directory, cookie, loopback EPMD and two fresh VMs per phase. It checks exactly 768 MiB, zero swap and no OOM events per VM. Each peer logs RSS, high water marks, cgroup current, peak, anonymous and file memory and Mirror storage counters. The flag `+MMmcs 0` is specific to this experiment. No runtime or admission defaults are relaxed.
+
+The pair commits an initial 100-row transaction under paired writes. The secondary exits. The eligible writer creates the remaining rows in batches, waits for checkpoint completion during loading, leaves a final committed transaction beyond the cut and reads every key before halting. Both VMs start cold. The stale peer must refuse a write alone, then catch up beyond its old base through checkpoint transfer and WAL replay. Each node reads its own local replica and checks every value and revision. The workload uses command version 1. The failover suite separately checks version 2 CAS, lease deletion and role reversal. The harness measures capacity during controlled checkpoint pacing, not maximum sustained ingest.
+
+For a small functional run without systemd use `bash scripts/mirror_768/pair.sh --local 1000`. Local mode cannot establish the cgroup limit. Neither run covers real ESS payloads, multipart uploads, physical NAS latency, power loss or external fencing. A high file-cache charge is not proof of application headroom. Check memory pressure and admission with the application running before any migration.
