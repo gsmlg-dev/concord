@@ -554,6 +554,46 @@ defmodule Concord.MirrorFailoverTest do
     assert {:ok, %{succeeded: true}} = cas(recovered, "final", promoted)
   end
 
+  @tag :cold_prepare
+  test "a disarmed owner restores its committed prefix before resolving an available prepare",
+       %{tmp_dir: root} do
+    {first, second} = names()
+    opts = [checkpoint: true, command_version: 2, catalog_backend: :disk]
+    a = boot(first, second, first, root, true, opts)
+    b = boot(second, first, first, root, true, opts)
+    assert_state(a, :mirrored, first)
+    assert_state(b, :mirrored, first)
+    assert {:ok, %{succeeded: true, revision: rev}} = cas(a, "shared", 0)
+    crash(b)
+    assert_state(a, :degraded, first)
+    assert {:ok, %{succeeded: true, revision: cut}} = cas(a, "cut", rev)
+    checkpoint_and_wait(a)
+
+    # Kill between durable prepare and local commit, without a paired peer.
+    # The pending CAS is neither an ancestry proof nor part of the snapshot.
+    %{head: head, base: base} = replica_info(a)
+    command = {:compare_and_swap, "cas", "pending", cut, %{}}
+    prepare = {:prepare, head, {:command, command, :available}}
+    assert {:ok, _, false} = call(a, Concord.Engine.Mirror.Replica, :call, [first, prepare])
+    crash(a)
+    a = boot(first, second, first, root, false, opts)
+    assert %{armed: false, pending?: true, head: ^head} = replica_info(a)
+    assert {:error, :cluster_not_ready} = call(a, Concord, :put, ["unsafe", 1])
+    assert checkpoint_stats(a).revision == cut
+    b = boot(second, first, first, root, false, opts)
+    assert_state(a, :mirrored, first)
+    assert_state(b, :mirrored, first)
+
+    for peer <- [a, b] do
+      assert %{pending?: false, base: installed} = replica_info(peer)
+      assert installed >= base
+      assert checkpoint_stats(peer).revision == cut + 1
+      assert {:ok, "pending"} = call(peer, Concord, :get, ["cas"])
+    end
+
+    assert {:ok, %{succeeded: false}} = cas(b, "stale", cut)
+  end
+
   test "v2 CAS token survives a checkpoint, peer replacement and cold restart", %{tmp_dir: root} do
     opts = [checkpoint: true, command_version: 2]
     {first, second} = names()
