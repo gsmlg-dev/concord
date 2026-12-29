@@ -18,6 +18,12 @@ defmodule Concord.Engine.Mirror do
   ETS mirrors on this replica. The default `:full` preserves both tables.
   Public reads use Core in either mode. Change this setting on restart.
 
+  Set `catalog_backend: :ordered` for a single ordered in-memory tree or
+  `:disk` for a local, disposable row file with an in-memory ordered index.
+  Both select compact views and require checkpointing. With `:disk`, the
+  parent of the journal directory must be writable and support unlinking
+  open files. The default `:maps` keeps the original state representation.
+
   Applications with external artifacts may configure a replication hook
   module implementing the callbacks below. Rejoin publishes metadata replay
   before checking the current artifacts. While recovery runs, any locally
@@ -178,12 +184,7 @@ defmodule Concord.Engine.Mirror do
       raise ArgumentError, "invalid two-host mirror configuration"
     end
 
-    views = Keyword.get(opts, :materialized_views, :full)
-
-    unless views in [:full, :compact] do
-      raise ArgumentError, "invalid Mirror materialized_views option"
-    end
-
+    {backend, views} = catalog_options!(opts)
     options = checkpoint_options!(opts)
 
     Map.merge(options, %{
@@ -195,9 +196,30 @@ defmodule Concord.Engine.Mirror do
       path: path,
       bootstrap: bootstrap,
       command_version: command_version,
+      catalog_backend: backend,
       materialized_views: views,
       replication_hook: replication_hook
     })
+  end
+
+  defp catalog_options!(opts) do
+    backend = Keyword.get(opts, :catalog_backend, :maps)
+
+    views =
+      Keyword.get(opts, :materialized_views, if(backend == :maps, do: :full, else: :compact))
+
+    unless backend == :maps or
+             (backend in [:ordered, :disk] and views == :compact and
+                Keyword.get(opts, :checkpoint) == true) do
+      raise ArgumentError,
+            "invalid Mirror catalog_backend or incompatible checkpoint/views options"
+    end
+
+    unless views in [:full, :compact] do
+      raise ArgumentError, "invalid Mirror materialized_views option"
+    end
+
+    {backend, views}
   end
 
   defp checkpoint_options!(opts) do

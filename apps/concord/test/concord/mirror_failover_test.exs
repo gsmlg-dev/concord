@@ -481,6 +481,79 @@ defmodule Concord.MirrorFailoverTest do
     end
   end
 
+  test "disk and ordered catalogs replay compact roots and exchange checkpoints across failover",
+       %{tmp_dir: root} do
+    {first, second} = names()
+    opts = [checkpoint: true, command_version: 2, hook: true]
+    compact = Keyword.put(opts, :materialized_views, :compact)
+    disk = Keyword.put(opts, :catalog_backend, :disk)
+    ordered = Keyword.put(opts, :catalog_backend, :ordered)
+    a = boot(first, second, first, root, true, compact)
+    b = boot(second, first, first, root, true, compact)
+    assert_state(a, :mirrored, first)
+    assert_state(b, :mirrored, first)
+    assert {:ok, %{succeeded: true, revision: seed}} = cas(a, "seed", 0)
+
+    assert_eventually(fn ->
+      checkpoint_stats(a).active and not checkpoint_stats(a).in_progress
+    end)
+
+    checkpoint_and_wait(a)
+    crash(b)
+    assert_state(a, :degraded, first)
+    assert {:ok, %{succeeded: true, revision: wal}} = cas(a, "from WAL", seed)
+    assert checkpoint_stats(a).journal_entries > 0
+    crash(a)
+
+    # A cold disk projection rebuilds from the existing v4 cut and committed suffix.
+    a = boot(first, second, first, root, false, disk)
+    assert %{revision: ^wal, catalog: %{backend: :disk, live_bytes: bytes}} = checkpoint_stats(a)
+    assert bytes > 0
+    assert {:error, :cluster_not_ready} = call(a, Concord, :put, ["unsafe", 1])
+    b = boot(second, first, first, root, false, ordered)
+    assert_state(a, :mirrored, first)
+    assert_state(b, :mirrored, first)
+    assert checkpoint_stats(b).catalog.backend == :ordered
+    assert_compact_views(a)
+    assert_compact_views(b)
+    assert {:ok, "from WAL"} = call(a, Concord, :get, ["cas"])
+    assert {:ok, %{succeeded: false, current_kv: %{mod_revision: ^wal}}} = cas(b, "stale", seed)
+    assert :ok = call(a, ConcordTestMirrorHook, :put_paired, ["artifact:paired", "accepted"])
+    {before_jump, _, _} = replica_info(b).head
+    crash(b)
+    assert_state(a, :degraded, first)
+
+    assert {:error, :cluster_not_ready} =
+             call(a, ConcordTestMirrorHook, :put_paired, ["artifact:paired", "denied"])
+
+    assert {:ok, %{succeeded: true, revision: cut}} = cas(a, "checkpoint", wal)
+    checkpoint_and_wait(a)
+    assert replica_info(a).base > before_jump
+    assert {:ok, %{succeeded: true, revision: tail}} = cas(a, "tail", cut)
+
+    # Jump from the disk owner to the ordered peer, then reverse the direction.
+    joined = boot(second, first, first, root, false, ordered)
+    assert_state(joined, :mirrored, first)
+    assert replica_info(joined).base > before_jump
+    {reverse_jump, _, _} = replica_info(a).head
+    crash(a)
+    assert_state(joined, :degraded, second)
+    assert {:ok, "accepted"} = call(joined, Concord, :get, ["artifact:paired"])
+    assert {:ok, "tail"} = call(joined, Concord, :get, ["cas"])
+    assert {:ok, %{succeeded: true, revision: promoted}} = cas(joined, "promoted", tail)
+    checkpoint_and_wait(joined)
+
+    recovered = boot(first, second, first, root, false, disk)
+    assert_state(recovered, :mirrored, second)
+    assert replica_info(recovered).base > reverse_jump
+    assert checkpoint_stats(recovered).catalog.live_bytes > 0
+    crash(joined)
+    assert_state(recovered, :degraded, first)
+    assert {:ok, "promoted"} = call(recovered, Concord, :get, ["cas"])
+    assert {:ok, %{succeeded: false}} = cas(recovered, "stale", tail)
+    assert {:ok, %{succeeded: true}} = cas(recovered, "final", promoted)
+  end
+
   test "v2 CAS token survives a checkpoint, peer replacement and cold restart", %{tmp_dir: root} do
     opts = [checkpoint: true, command_version: 2]
     {first, second} = names()
@@ -628,6 +701,7 @@ defmodule Concord.MirrorFailoverTest do
           :command_version,
           :checkpoint_ops,
           :retain_revisions,
+          :catalog_backend,
           :materialized_views
         ])
       )

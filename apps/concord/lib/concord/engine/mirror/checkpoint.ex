@@ -1,12 +1,12 @@
 defmodule Concord.Engine.Mirror.Checkpoint do
   @moduledoc false
 
-  alias Concord.Engine.Mirror.{Journal, Lineage, Retention}
-  alias Concord.StateMachine.Core
+  alias Concord.Engine.Mirror.{Journal, Lineage, Projection, Retention}
 
   # v4 streams normally decode current before store. Recover the same value
   # sharing as Core.put_record. The stream reader retains the original row on
   # any exact mismatch, so normal snapshot validation still sees corruption.
+  def row_sharing(%{reader: _} = config), do: Projection.builder(config)
   def row_sharing(%{materialized_views: :compact}), do: &store_projection/3
   def row_sharing(_config), do: nil
 
@@ -40,6 +40,7 @@ defmodule Concord.Engine.Mirror.Checkpoint do
       wal_version: storage.write_version,
       checkpoint:
         Map.merge(counters, %{
+          catalog: Projection.stats(state.config, machine),
           active: Lineage.active?(journal.lineage),
           generation: storage.generation,
           base_op_number: journal.log.base_op_number,
@@ -100,8 +101,9 @@ defmodule Concord.Engine.Mirror.Checkpoint do
   defp start(state) do
     state = %{state | checkpoint_started: System.monotonic_time()}
 
-    with {:ok, core} <- Core.snapshot(state.machine),
+    with {:ok, core} <- Projection.snapshot(state.machine),
          {:ok, journal, ticket} <- Journal.begin_checkpoint(state.journal, core) do
+      :ok = Projection.pin(state.config)
       ref = make_ref()
       send(self(), {:checkpoint_chunk, ref})
       %{state | journal: journal, checkpoint_job: {ref, ticket}, checkpoint_error: nil}
@@ -121,6 +123,7 @@ defmodule Concord.Engine.Mirror.Checkpoint do
       {:ready, ready} ->
         case Journal.finish_checkpoint(state.journal, ready) do
           {:ok, journal} ->
+            :ok = Projection.unpin(state.config)
             next = %{state | journal: journal, checkpoint_job: nil, checkpoint_after: nil}
             notify(next, :ok)
             {:noreply, next}
@@ -131,6 +134,7 @@ defmodule Concord.Engine.Mirror.Checkpoint do
         end
 
       {:error, reason} ->
+        :ok = Projection.unpin(state.config)
         {:noreply, failed(%{state | checkpoint_job: nil}, reason)}
     end
   end
@@ -141,6 +145,7 @@ defmodule Concord.Engine.Mirror.Checkpoint do
 
   def cancel(%{checkpoint_job: {_, ticket}} = state) do
     Journal.cancel_checkpoint(ticket)
+    :ok = Projection.unpin(state.config)
     notify(state, :cancelled)
     %{state | checkpoint_job: nil}
   end
