@@ -1,6 +1,34 @@
 defmodule ViewstampedReplication.Storage.CheckpointStream do
   @moduledoc false
 
+  defmodule Table do
+    @moduledoc false
+    @enforce_keys [:size, :cursor, :next, :token]
+    defstruct @enforce_keys
+
+    # A local, frozen row source. next/1 returns :none or {key, value, cursor}
+    # in strictly increasing order, allowing duplicate checks in constant space.
+    # A decoded map with a :__struct__ key must never supply executable code.
+    def new(size, cursor, next) when is_integer(size) and size >= 0 and is_function(next, 1) do
+      token = Process.get(__MODULE__) || make_ref()
+      Process.put(__MODULE__, token)
+      %__MODULE__{size: size, cursor: cursor, next: next, token: token}
+    end
+
+    def local?(%__MODULE__{token: token}),
+      do: is_reference(token) and token == Process.get(__MODULE__)
+  end
+
+  defmodule Builder do
+    @moduledoc false
+    # start.(field, count, earlier_fields) returns :default, :error or
+    # {:ok, acc, put, finish}. A custom put.(acc, key, value) owns the
+    # duplicate-key check and returns {:ok, acc} or :error. finish.(acc)
+    # validates the complete field and returns {:ok, table} or :error.
+    @enforce_keys [:start]
+    defstruct @enforce_keys
+  end
+
   # This is the logical transfer format. The opaque snapshot metadata stays
   # together, while the state machine's tables are streamed one row at a time.
   # Local WAL positions, replica identity, pending entries and hard state live
@@ -21,17 +49,8 @@ defmodule ViewstampedReplication.Storage.CheckpointStream do
   end
 
   def start(path, %{state_machine: %{state: state}} = snapshot, limit) when is_map(state) do
-    fields =
-      state
-      |> :maps.to_list()
-      |> Enum.filter(fn {_, value} -> is_map(value) end)
-      |> Enum.map(fn {key, value} -> {key, map_size(value)} end)
-      |> Enum.sort()
-
-    scalars = Map.drop(state, Enum.map(fields, &elem(&1, 0)))
-    header = {@format, put_in(snapshot.state_machine.state, scalars), fields}
-
-    with {:ok, io} <-
+    with {:ok, fields, iterators} <- tables(state),
+         {:ok, io} <-
            :file.open(String.to_charlist(path), [
              :binary,
              :raw,
@@ -39,13 +58,12 @@ defmodule ViewstampedReplication.Storage.CheckpointStream do
              :exclusive,
              :delayed_write
            ]) do
+      scalars = Map.drop(state, Enum.map(fields, &elem(&1, 0)))
+      header = {@format, put_in(snapshot.state_machine.state, scalars), fields}
       writer = {io, limit, 0, :crypto.hash_init(:sha256)}
 
       case put_record(writer, header) do
         {:ok, writer} ->
-          iterators =
-            Enum.map(fields, fn {field, _} -> :maps.iterator(Map.fetch!(state, field)) end)
-
           {:ok, {writer, iterators}}
 
         error ->
@@ -56,6 +74,31 @@ defmodule ViewstampedReplication.Storage.CheckpointStream do
   end
 
   def start(_path, _snapshot, _limit), do: {:error, :invalid_snapshot}
+
+  defp tables(state) do
+    state
+    |> :maps.to_list()
+    |> Enum.filter(fn {_, value} -> is_map(value) end)
+    |> Enum.sort(:desc)
+    |> Enum.reduce_while({:ok, [], []}, &add_table/2)
+  end
+
+  defp add_table(
+         {field, %Table{size: size, cursor: cursor, next: next, token: token} = table},
+         {:ok, fields, iterators}
+       )
+       when map_size(table) == 5 and is_reference(token) and is_function(next, 1) do
+    if Table.local?(table) and is_integer(size) and size >= 0 do
+      iterator = {:ordered, size, cursor, next, :first}
+      {:cont, {:ok, [{field, size} | fields], [iterator | iterators]}}
+    else
+      {:halt, {:error, :invalid_snapshot}}
+    end
+  end
+
+  defp add_table({field, map}, {:ok, fields, iterators}) do
+    {:cont, {:ok, [{field, map_size(map)} | fields], [:maps.iterator(map) | iterators]}}
+  end
 
   def cancel({{io, _, _, _}, _}), do: :file.close(io)
 
@@ -77,9 +120,13 @@ defmodule ViewstampedReplication.Storage.CheckpointStream do
        do: {:more, cursor}
 
   defp advance({writer, [iterator | rest]} = cursor, remaining, stop) do
-    case :maps.next(iterator) do
+    case next_row(iterator) do
       :none ->
         advance({writer, rest}, remaining, stop)
+
+      :invalid ->
+        cancel(cursor)
+        {:error, :invalid_snapshot}
 
       {key, value, next} ->
         case put_record(writer, {key, value}) do
@@ -92,6 +139,21 @@ defmodule ViewstampedReplication.Storage.CheckpointStream do
         end
     end
   end
+
+  defp next_row({:ordered, remaining, cursor, next, previous}) do
+    case next.(cursor) do
+      :none when remaining == 0 ->
+        :none
+
+      {key, value, cursor} when remaining > 0 and (previous == :first or previous < {key}) ->
+        {key, value, {:ordered, remaining - 1, cursor, next, {key}}}
+
+      _ ->
+        :invalid
+    end
+  end
+
+  defp next_row(iterator), do: :maps.next(iterator)
 
   defp put_record({io, limit, bytes, hash}, record) do
     size = :erlang.external_size(record, [:deterministic])
@@ -118,8 +180,8 @@ defmodule ViewstampedReplication.Storage.CheckpointStream do
   defp put_blocks(io, part), do: :file.write(io, part)
 
   # An optional in-process callback can propose a value from an earlier
-  # field for sharing. It cannot change any decoded key or value. Every
-  # row still goes through framing, CRC, ETF and duplicate-key checks.
+  # field for sharing. A local Builder can instead consume validated rows
+  # directly into an application-specific representation.
   def read(path, limit, options, share \\ nil) do
     with {:ok, %{type: :regular, size: size}} when size <= limit <- File.lstat(path),
          {:ok, io} <- :file.open(String.to_charlist(path), [:read, :raw, :binary, :read_ahead]) do
@@ -139,6 +201,7 @@ defmodule ViewstampedReplication.Storage.CheckpointStream do
 
     with {:ok, {@format, %{state_machine: %{state: scalars}} = snapshot, fields}, reader}
          when is_map(scalars) and is_list(fields) <- next_record(reader),
+         false <- Enum.any?(:maps.to_list(scalars), fn {_, value} -> is_map(value) end),
          {:ok, state, {_, 0, _}} <- read_fields(reader, fields, scalars, share) do
       {:ok, put_in(snapshot.state_machine.state, state)}
     else
@@ -150,31 +213,50 @@ defmodule ViewstampedReplication.Storage.CheckpointStream do
 
   defp read_fields(reader, [{field, count} | fields], state, share)
        when is_atom(field) and not is_map_key(state, field) and is_integer(count) and count >= 0 do
-    lookup = if share, do: fn key -> share.(field, state, key) end
-
-    with {:ok, rows, reader} <- read_rows(reader, count, %{}, lookup) do
+    with {:ok, acc, put, finish} <- builder(share, field, count, state),
+         {:ok, acc, reader} <- read_rows(reader, count, acc, put),
+         {:ok, rows} <- finish.(acc) do
       read_fields(reader, fields, Map.put(state, field, rows), share)
-    end
-  end
-
-  defp read_fields(_, _, _, _), do: :invalid
-
-  defp read_rows(reader, 0, rows, _lookup), do: {:ok, rows, reader}
-
-  defp read_rows(reader, count, rows, lookup) do
-    with {:ok, {key, value}, reader} when not is_map_key(rows, key) <- next_record(reader) do
-      row = share_equal(lookup, key, value)
-      read_rows(reader, count - 1, Map.put(rows, key, row), lookup)
     else
       _ -> :invalid
     end
   end
 
-  defp share_equal(nil, _key, value), do: value
+  defp read_fields(_, _, _, _), do: :invalid
 
-  defp share_equal(lookup, key, value) do
-    candidate = lookup.(key)
-    if candidate === value, do: candidate, else: value
+  defp builder(%Builder{start: start}, field, count, state) do
+    case start.(field, count, state) do
+      :default -> builder(nil, field, count, state)
+      {:ok, _, put, finish} = spec when is_function(put, 3) and is_function(finish, 1) -> spec
+      _ -> :invalid
+    end
+  end
+
+  defp builder(nil, _, _, _), do: {:ok, %{}, &insert/3, &{:ok, &1}}
+
+  defp builder(share, field, _, state) when is_function(share, 3) do
+    put = fn rows, key, value ->
+      candidate = share.(field, state, key)
+      insert(rows, key, if(candidate === value, do: candidate, else: value))
+    end
+
+    {:ok, %{}, put, &{:ok, &1}}
+  end
+
+  defp insert(rows, key, value) when not is_map_key(rows, key),
+    do: {:ok, Map.put(rows, key, value)}
+
+  defp insert(_, _, _), do: :error
+
+  defp read_rows(reader, 0, rows, _put), do: {:ok, rows, reader}
+
+  defp read_rows(reader, count, rows, put) do
+    with {:ok, {key, value}, reader} <- next_record(reader),
+         {:ok, rows} <- put.(rows, key, value) do
+      read_rows(reader, count - 1, rows, put)
+    else
+      _ -> :invalid
+    end
   end
 
   defp next_record({io, remaining, options}) do
