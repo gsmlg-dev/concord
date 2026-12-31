@@ -13,14 +13,14 @@ This feature is opt-in for the two-host Mirror engine. It requires a matching bu
 
 ## Options and signals
 
-The following defaults apply to Concord 3.3.0. Calibrate them with a representative workload before enabling checkpointing.
+The following defaults apply to Concord 3.4.1. Calibrate them with a representative workload before enabling checkpointing.
 
 | Mirror option | Default | Behavior |
 | --- | ---: | --- |
 | checkpoint | false | Enables the local capability and retention indexes |
 | checkpoint_ops | 4096 | Committed operations since the base, including maintenance |
 | checkpoint_bytes | 16 MiB | Active WAL trigger in bytes |
-| checkpoint_interval_ms | 60000 | Attempt a dirty checkpoint, skip an idle clean head |
+| checkpoint_interval_ms | 900000 for `:disk`, 60000 otherwise | Attempt a dirty checkpoint, skip an idle clean head |
 | checkpoint_max_bytes | 512 MiB | Limit per logical snapshot file, also checked on incoming transfer |
 | wal_hard_bytes | 32 MiB | Bound the active generation WAL, preflight append plus completion and 8192 bytes of protocol headroom |
 | journal_max_bytes | 32 MiB | Sum of encoded retained entries including a pending prepare |
@@ -29,9 +29,13 @@ The following defaults apply to Concord 3.3.0. Calibrate them with a representat
 | history_max_bytes | 32 MiB | Reject growth past the history map budget |
 | requests_max_bytes | :infinity | Optional byte admission limit, existing receipt count and revision rules still apply |
 
+Disk catalogs can rewrite hundreds of MiB after just a few maintenance operations. The longer periodic interval coalesces these updates. An explicit interval overrides either default. Check `checkpoint.interval_ms` locally. Operation and byte thresholds still trigger on writes, and manual requests remain available. WAL sync and admission limits are unchanged.
+
 Byte options use integer bytes. The WAL trigger plus the reserve must be less than the hard limit. Mirror reports the local storage counters under `checkpoint` together with the actual frame writer version. Journal, history and request sizes use external term size estimates. The counts exclude ETS copies, binary sharing, BEAM heap overhead, current values, change log events and in-flight work. They do not measure RSS. At rest after the second published cut, budget for two WALs, two snapshots, two manifests and CURRENT. During staging add one generation or a transfer file and temporary root. During legacy import allow the full unbounded old WAL, decoded log and initial working state. Measure actual cgroup peak. A valid large legacy root may exceed the target memory or disk limits before it can be compacted.
 
 The event `[:concord, :mirror, :checkpoint]` carries native duration, generation, WAL and checkpoint bytes and base op, with outcome in metadata. It contains no keys or values. Check `last_error`, `in_progress`, `active`, the base-to-commit gap, physical directory usage and the peer's eligibility. Capacity errors include `:wal_capacity`, `:mirror_journal_limit`, `:mirror_history_limit`, `:mirror_requests_limit` and `:checkpoint_capacity`. A blocked workload needs capacity or policy review. Retention does not evict a still-valid receipt to admit a new one. Lowering a budget below the required working set can stall progress. A storage error with uncertain durability stops the writer for recovery. Staging-only errors retain the published root and retry with a delay.
+
+The `[:concord, :mirror, :routing_status]` event measures request duration, queue wait, local replica lookup and peer lookup including prefix verification (`duration`, `queue_duration`, `local_duration`, `peer_duration` in native time units). Outcome metadata reports the routing state, `:timeout` or `:error`. An expired queued probe reports when dequeued. No cached route grants permission to write.
 
 ## Live catalog memory
 
@@ -88,7 +92,7 @@ On restart, validate CURRENT, manifest, checkpoint, WAL header, sealed boundary,
 | Peer behind a known acknowledgement, unknown fork, session or identity mismatch | Refuse automatic overwrite and admission |
 | Snapshot received | Check size, digest, source session, proof, cursor, Core validation and monotonic R and F. Install using the target's local identity and sequence, invalidate the old session and keep it disarmed |
 
-A peer streams at most four 1 MiB chunks per synchronization pass with one request outstanding. An active send temporarily defers new cuts. An interrupted transfer can continue at its verified in-process offset. After restart it starts again. Idle transfers expire after 30 seconds. A changed offer requires a new transfer. A peer can reject a valid user atom unknown to its VM under safe decoding. Sustained writes faster than suffix catch-up can delay convergence. The final local install is synchronous and temporarily holds old and new state. These are operational limits to test.
+A peer streams at most four 1 MiB chunks per synchronization pass with one request outstanding. After four successful chunks it immediately schedules another pass through the coordinator mailbox, with fresh session and prefix checks. Failures and idle polls keep the normal interval. The receiver validates and syncs the logical stream, renames it into the unpublished generation and verifies its digest again. The local WAL, manifest and CURRENT publication barriers apply before the new projection serves. An active send temporarily defers new cuts. An interrupted transfer can continue at its verified in-process offset. After restart it starts again. Idle transfers expire after 30 seconds. A changed offer requires a new transfer. A peer can reject a valid user atom unknown to its VM under safe decoding. Sustained writes faster than suffix catch-up can delay convergence. The final local install is synchronous and temporarily holds old and new state. These are operational limits to test.
 
 Artifact validation remains an application responsibility. A matching recovery stamp includes both sessions, the common head, artifact epochs and local dirty count. A stale completion cannot authorize a newly installed peer. The configured hook must validate live external data, including hashes, sizes and application generation. Metadata catch-up alone cannot establish physical blob integrity.
 

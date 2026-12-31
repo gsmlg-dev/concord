@@ -1,8 +1,8 @@
 defmodule Concord.Engine.Mirror.Transfer do
   @moduledoc false
 
-  alias Concord.Engine.Mirror.{Checkpoint, Journal, Lineage, Projection, Replica}
-  alias ViewstampedReplication.Storage.{CheckpointStream, Generation}
+  alias Concord.Engine.Mirror.{Journal, Lineage, Projection, Replica}
+  alias ViewstampedReplication.Storage.CheckpointStream
 
   @chunk 1_048_576
   @idle_ms 30_000
@@ -233,40 +233,17 @@ defmodule Concord.Engine.Mirror.Transfer do
     config = Projection.open(state.config)
     candidate = %{state | config: config}
 
-    with {:ok, %{last_op_number: index, cursor: cursor} = snapshot} <-
-           Generation.read_stream(
-             temporary(state),
-             config.checkpoint_max_bytes,
-             Checkpoint.row_sharing(config)
-           ),
-         true <- index == elem(offer.cursor, 0) and cursor == offer.cursor,
-         {:reply, :ok, _} = success <- install(candidate, snapshot) do
-      :ok = Projection.close(state.config)
-      success
-    else
-      {:stop, _, _, _} = stop ->
-        stop
+    case Replica.install_checkpoint(candidate, offer) do
+      {:ok, next} ->
+        :ok = Projection.close(state.config)
+        {:reply, :ok, %{next | transfer: nil}}
 
-      {:reply, {:error, reason}, _} ->
+      {:error, {:journal_io, _} = reason} ->
+        {:stop, reason, {:error, reason}, state}
+
+      {:error, reason} ->
         :ok = Projection.close(config)
         reset(state, reason)
-
-      _ ->
-        :ok = Projection.close(config)
-        reset(state, :mirror_invalid_checkpoint)
-    end
-  end
-
-  defp install(state, snapshot) do
-    # This staging file was never a recovery root. Once decoded, drop it
-    # before writing the target's generation, including its own sequence.
-    with :ok <- discard(temporary(state)),
-         {:ok, next} <-
-           Replica.install_checkpoint(state, snapshot, Lineage.installed(snapshot.cursor)) do
-      {:reply, :ok, %{next | transfer: nil}}
-    else
-      {:error, {:journal_io, _} = reason} -> {:stop, reason, {:error, reason}, state}
-      {:error, reason} -> reset(state, reason)
     end
   end
 

@@ -43,6 +43,20 @@ defmodule ViewstampedReplication.Storage.CheckpointStreamTest do
     assert {:ok, ^expected} = Generation.read_stream(path, bytes)
   end
 
+  test "small and multi-block records retain byte-exact frames and digest", %{tmp_dir: dir} do
+    path = Path.join(dir, "frames")
+    payload = :binary.copy(<<7>>, @limit + 1)
+    data = snapshot(%{current: %{"single" => payload}})
+    header = {:vsr_checkpoint_rows_v1, snapshot(%{}), [current: 1]}
+    expected = frame(header) <> frame({"single", payload})
+
+    assert {:ok, bytes, digest} = CheckpointStream.write(path, data, byte_size(expected))
+    assert bytes == byte_size(expected)
+    assert digest == :crypto.hash(:sha256, expected)
+    assert File.read!(path) == expected
+    assert {:ok, ^data} = Generation.read_stream(path, bytes)
+  end
+
   test "wrong lengths and unordered or duplicate keys cannot be published", %{tmp_dir: dir} do
     {:ok, storage} = Generation.open(path: dir, configuration_hash: "group", replica_id: :one)
     {:ok, _, storage} = Generation.recover(storage)

@@ -2,8 +2,8 @@ defmodule ViewstampedReplication.Storage.GenerationTest do
   use ExUnit.Case, async: true
 
   alias ViewstampedReplication.{Log, LogEntry}
-  alias ViewstampedReplication.Storage.Generation
   alias ViewstampedReplication.Storage.File, as: WAL
+  alias ViewstampedReplication.Storage.Generation
 
   @moduletag :tmp_dir
 
@@ -154,23 +154,134 @@ defmodule ViewstampedReplication.Storage.GenerationTest do
              recover(target, replica_id: :two, configuration_hash: "other")
   end
 
+  defp stage(storage, snapshot) do
+    path = Path.join(storage.directory, "mirror-transfer.recv.tmp")
+    {:ok, bytes, digest} = Generation.write_stream(path, snapshot)
+    {path, bytes, digest}
+  end
+
+  defp accept(snapshot), do: {:ok, %{lineage: :verified}, snapshot}
+
+  test "staged installation keeps the verified stream and uses receiver-only metadata", %{
+    tmp_dir: path
+  } do
+    storage = open(path, replica_id: :two) |> commit(1)
+    {:ok, local} = Generation.persist_hard_state(storage, %{local_only: "target"})
+    {:ok, pending} = Generation.append(local, entry(2, "uncommitted"))
+    data = snapshot(3)
+    {staged, bytes, digest} = stage(pending, data)
+    inode = File.stat!(staged).inode
+
+    assert {:ok, active, ^data} =
+             Generation.install_staged(pending, bytes, digest, nil, &accept/1)
+
+    refute File.exists?(staged)
+    assert File.stat!(active.checkpoint_path).inode == inode
+    assert active.checkpoint_digest == digest
+    assert active.sequence == pending.sequence
+    assert {:ok, restored, _} = recover(path, replica_id: :two)
+    assert restored.snapshot == data
+    assert restored.replica_id == :two
+    assert restored.hard_state == %{local_only: "target", lineage: :verified}
+    assert restored.log == %Log{base_op_number: 3}
+    assert {:error, :replica_id_mismatch} = recover(path)
+  end
+
+  test "rejects invalid, stale, changed or over-limit staging without replacing CURRENT", %{
+    tmp_dir: path
+  } do
+    {:ok, active} = Generation.checkpoint(commit(open(path), 1), snapshot(1))
+    {staged, bytes, digest} = stage(active, snapshot(1))
+
+    assert {:rejected, :invalid_snapshot} =
+             Generation.install_staged(active, bytes, digest, nil, &accept/1)
+
+    File.write!(staged, "unreadable")
+
+    assert {:rejected, :invalid_checkpoint_stream} =
+             Generation.install_staged(
+               active,
+               10,
+               :crypto.hash(:sha256, "unreadable"),
+               nil,
+               &accept/1
+             )
+
+    File.rm!(staged)
+
+    {^staged, bytes, digest} = stage(active, snapshot(2))
+    small = %{active | max_checkpoint_bytes: bytes - 1}
+    assert {:rejected, _} = Generation.install_staged(small, bytes, digest, nil, &accept/1)
+
+    assert {:rejected, :bad_cursor} =
+             Generation.install_staged(active, bytes, digest, nil, fn _ ->
+               {:error, :bad_cursor}
+             end)
+
+    mutate = fn snapshot ->
+      File.write!(staged, :binary.copy("X", bytes))
+      accept(snapshot)
+    end
+
+    assert {:error, :checkpoint_checksum} =
+             Generation.install_staged(active, bytes, digest, nil, mutate)
+
+    assert {:ok, %{commit_number: 1}, %{generation: 1}} = recover(path)
+    {_, bytes, digest} = stage(active, snapshot(2))
+    assert {:ok, _, _} = Generation.install_staged(active, bytes, digest, nil, &accept/1)
+    assert {:ok, %{commit_number: 2}, %{generation: 2}} = recover(path)
+  end
+
+  @stages [
+    :snapshot_write,
+    :snapshot_sync,
+    :tail_write,
+    :tail_sync,
+    :manifest_write,
+    :manifest_sync,
+    :current_write,
+    :current_rename,
+    :directory_sync,
+    :retire_old
+  ]
+
+  test "interrupted staged installation always recovers an intact local root", %{tmp_dir: root} do
+    for stage <- @stages do
+      path = Path.join(root, Atom.to_string(stage))
+      {:ok, first} = Generation.checkpoint(commit(open(path), 1), snapshot(1))
+      storage = commit(first, 2)
+      hook = fn point -> if point == stage, do: {:error, :eio}, else: :ok end
+      {_, bytes, digest} = stage(storage, snapshot(3))
+
+      assert {:error, :eio} =
+               Generation.install_staged(
+                 %{storage | fault_hook: hook},
+                 bytes,
+                 digest,
+                 nil,
+                 &accept/1
+               )
+
+      assert {:ok, recovered, reopened} = recover(path)
+
+      if stage in [:directory_sync, :retire_old] do
+        assert reopened.generation == 2
+        assert recovered.snapshot == snapshot(3)
+        assert recovered.commit_number == 3
+        assert recovered.hard_state == %{lineage: :verified}
+      else
+        assert reopened.generation == 1
+        assert recovered.snapshot == snapshot(1)
+        assert recovered.commit_number == 2
+        assert recovered.log.entries == [entry(2)]
+      end
+    end
+  end
+
   test "every interrupted cutover recovers the previous or the fully published root", %{
     tmp_dir: root
   } do
-    stages = [
-      :snapshot_write,
-      :snapshot_sync,
-      :tail_write,
-      :tail_sync,
-      :manifest_write,
-      :manifest_sync,
-      :current_write,
-      :current_rename,
-      :directory_sync,
-      :retire_old
-    ]
-
-    for stage <- stages do
+    for stage <- @stages do
       path = Path.join(root, Atom.to_string(stage))
       storage = open(path) |> commit(1)
       {:ok, first} = Generation.checkpoint(storage, snapshot(1))

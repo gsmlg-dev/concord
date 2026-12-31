@@ -237,6 +237,55 @@ defmodule ViewstampedReplication.Storage.Generation do
 
   def begin_checkpoint(storage, %{last_op_number: base} = snapshot, hard_state)
       when is_integer(base) and base >= storage.memory.commit_number and is_map(hard_state) do
+    with {:ok, ticket} <- prepare_checkpoint(storage, base, hard_state),
+         {:ok, writer} <-
+           CheckpointStream.start(ticket.path, snapshot, storage.max_checkpoint_bytes) do
+      {:ok, %{ticket | writer: writer}}
+    end
+  end
+
+  def begin_checkpoint(_, _, _), do: {:error, :invalid_snapshot}
+
+  # The staged bytes are the logical snapshot only. Derive the base from the
+  # safe decoder and let the receiver validate the complete state before any
+  # publication work. A rejected candidate leaves the serving root untouched.
+  @doc false
+  def install_staged(storage, bytes, digest, share, accept)
+      when is_integer(bytes) and bytes > 0 and bytes <= storage.max_checkpoint_bytes and
+             is_binary(digest) and byte_size(digest) == 32 and is_function(accept, 1) do
+    path = Path.join(storage.directory, "mirror-transfer.recv.tmp")
+
+    with {:ok, %{last_op_number: base} = snapshot}
+         when is_integer(base) and base > storage.memory.commit_number <-
+           read_stream(path, bytes, share),
+         {:ok, hard_state, candidate} when is_map(hard_state) <- accept.(snapshot) do
+      with {:ok, ticket} <- prepare_checkpoint(storage, base, hard_state),
+           :ok <- sync_staged(path),
+           :ok <- File.rename(path, ticket.path),
+           :ok <- CheckpointStream.verify(ticket.path, bytes, digest),
+           {:ok, next} <-
+             finish_checkpoint(storage, Map.merge(ticket, %{bytes: bytes, digest: digest})) do
+        {:ok, next, candidate}
+      end
+    else
+      {:error, reason} -> {:rejected, reason}
+      _ -> {:rejected, :invalid_snapshot}
+    end
+  end
+
+  def install_staged(_, _, _, _, _), do: {:rejected, :invalid_snapshot}
+
+  # The receiver appended chunks without syncing them. Sync the existing
+  # inode before moving it and verify it under the final name. The common
+  # publication barrier syncs the directory before replacing CURRENT.
+  defp sync_staged(path) do
+    with {:ok, io} <- :file.open(String.to_charlist(path), [:read, :write, :raw, :binary]) do
+      result = :file.sync(io)
+      with :ok <- :file.close(io), do: result
+    end
+  end
+
+  defp prepare_checkpoint(storage, base, hard_state) do
     g = storage.generation + 1
     path = filename(storage.directory, g, "snapshot")
 
@@ -244,11 +293,10 @@ defmodule ViewstampedReplication.Storage.Generation do
          :ok <- prepare_root(storage),
          :ok <- collect(storage.directory, storage.generation),
          {:ok, memory} <- frozen_memory(storage.memory, base, hard_state),
-         :ok <- fault(storage, :snapshot_write),
-         {:ok, writer} <- CheckpointStream.start(path, snapshot, storage.max_checkpoint_bytes) do
+         :ok <- fault(storage, :snapshot_write) do
       {:ok,
        %{
-         writer: writer,
+         writer: nil,
          verifier: nil,
          generation: g,
          path: path,
@@ -260,8 +308,6 @@ defmodule ViewstampedReplication.Storage.Generation do
        }}
     end
   end
-
-  def begin_checkpoint(_, _, _), do: {:error, :invalid_snapshot}
 
   defp frozen_memory(memory, base, extra) do
     with {:ok, log} <- checkpoint_log(memory, base),

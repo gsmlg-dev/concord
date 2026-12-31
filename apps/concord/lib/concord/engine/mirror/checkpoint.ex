@@ -42,6 +42,7 @@ defmodule Concord.Engine.Mirror.Checkpoint do
         Map.merge(counters, %{
           catalog: Projection.stats(state.config, machine),
           active: Lineage.active?(journal.lineage),
+          interval_ms: state.config.checkpoint_interval_ms,
           generation: storage.generation,
           base_op_number: journal.log.base_op_number,
           committed: journal.committed,

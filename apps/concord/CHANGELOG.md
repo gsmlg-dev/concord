@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.4.1] - 2026-12-31
+
+### Fixed
+
+- A stale Mirror peer now installs the verified, synced checkpoint stream
+  directly. It retains its own identity, WAL sequence and publication barrier.
+  Successful four-chunk batches resume after yielding to the mailbox.
+- Reduce repeated peer probes on fully settled pairs. Report queue and
+  replica timings for routing probes without caching eligibility.
+- The disk catalog's default dirty checkpoint period increases from one
+  minute to fifteen minutes. Explicit intervals and operation, WAL and
+  manual triggers retain their existing behavior.
+
+Use matching 3.4.1 umbrella packages. Existing checkpoint and WAL formats
+are unchanged. Refs #132.
+
 ## [3.4.0] - 2026-12-30
 
 ### Added

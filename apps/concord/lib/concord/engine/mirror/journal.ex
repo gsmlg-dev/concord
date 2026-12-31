@@ -366,35 +366,45 @@ defmodule Concord.Engine.Mirror.Journal do
     end
   end
 
-  def validate_install(journal, snapshot, lineage) do
-    with {:ok, {index, _, _} = target} <- snapshot_cursor(journal, snapshot),
-         true <- index > journal.committed and Lineage.active?(journal.lineage),
-         true <- lineage == Lineage.installed(target) do
-      :ok
-    else
-      _ -> {:error, :mirror_invalid_checkpoint}
-    end
-  end
+  def install(journal, offer, share, restore) do
+    target = offer.cursor
+    lineage = Lineage.installed(target)
 
-  def install(journal, snapshot, lineage) do
-    with :ok <- validate_install(journal, snapshot, lineage) do
-      case Storage.checkpoint(journal.storage, snapshot, %{mirror_lineage: lineage}) do
-        {:ok, storage} ->
-          {:ok,
-           %{
-             journal
-             | storage: storage,
-               committed: snapshot.last_op_number,
-               log: storage.memory.log,
-               journal_bytes: 0,
-               base_cursor: snapshot.cursor,
-               lineage: lineage,
-               snapshot: nil
-           }}
-
-        {:error, reason} ->
-          {:error, {:journal_io, reason}}
+    accept = fn snapshot ->
+      with {:ok, ^target} <- snapshot_cursor(journal, snapshot),
+           true <- elem(target, 0) > journal.committed and Lineage.active?(journal.lineage),
+           true <- head(journal) == offer.previous,
+           {:ok, machine} <- restore.(snapshot) do
+        {:ok, %{mirror_lineage: lineage}, machine}
+      else
+        {:error, _} = error -> error
+        _ -> {:error, :mirror_invalid_checkpoint}
       end
+    end
+
+    case Storage.install_staged(journal.storage, offer.bytes, offer.digest, share, accept) do
+      {:ok, storage, machine} ->
+        updated = %{
+          journal
+          | storage: storage,
+            committed: elem(target, 0),
+            log: storage.memory.log,
+            journal_bytes: 0,
+            base_cursor: target,
+            lineage: lineage,
+            snapshot: nil
+        }
+
+        {:ok, updated, machine}
+
+      {:rejected, reason} when reason in [:invalid_snapshot, :invalid_checkpoint_stream] ->
+        {:error, :mirror_invalid_checkpoint}
+
+      {:rejected, reason} ->
+        {:error, reason}
+
+      {:error, reason} ->
+        {:error, {:journal_io, reason}}
     end
   end
 

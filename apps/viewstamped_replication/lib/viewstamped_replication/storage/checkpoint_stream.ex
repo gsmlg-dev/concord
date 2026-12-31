@@ -165,11 +165,17 @@ defmodule ViewstampedReplication.Storage.CheckpointStream do
       len = byte_size(body)
       header = <<len::32, :erlang.crc32(<<len::32>>)::32, :erlang.crc32(body)::32>>
 
-      with :ok <- :file.write(io, header),
-           :ok <- put_blocks(io, body) do
+      with :ok <- write_frame(io, header, body) do
         {:ok, {io, limit, bytes + 12 + len, :crypto.hash_update(hash, [header, body])}}
       end
     end
+  end
+
+  defp write_frame(io, header, body) when byte_size(body) + 12 <= @block,
+    do: :file.write(io, [header, body])
+
+  defp write_frame(io, header, body) do
+    with :ok <- :file.write(io, header), do: put_blocks(io, body)
   end
 
   defp put_blocks(io, <<part::binary-size(@block), rest::binary>>) do
