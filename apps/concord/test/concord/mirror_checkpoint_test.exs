@@ -8,6 +8,26 @@ defmodule Concord.MirrorCheckpointTest do
 
   @moduletag :tmp_dir
 
+  def record_probe(_event, measurements, metadata, pid) do
+    send(pid, {:probe, measurements, metadata})
+  end
+
+  test "a routing probe that expired in the queue reports latency and cannot grant admission" do
+    handler = make_ref()
+    event = [:concord, :mirror, :routing_status]
+    :ok = :telemetry.attach(handler, event, &__MODULE__.record_probe/4, self())
+    on_exit(fn -> :telemetry.detach(handler) end)
+    request = {{:routing_status, System.monotonic_time() - 1}, Concord.Deadline.start(timeout: 0)}
+    state = %{config: %{local: node()}}
+
+    assert {:reply, {:error, :timeout}, ^state} =
+             Concord.Engine.Mirror.Coordinator.handle_call(request, {self(), make_ref()}, state)
+
+    assert_receive {:probe, m, %{outcome: :timeout}}
+    assert m.queue_duration > 0
+    assert m.duration == m.queue_duration + m.local_duration + m.peer_duration
+  end
+
   for tag <- ["3.2.1", "3.2.2"], version <- [1, 2], mode <- [:full, :compact] do
     @tag tag_name: tag, command_version: version, views: mode
     test "recover #{tag} v#{version} with #{mode} views, cut the prefix and replay only the committed tail",

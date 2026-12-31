@@ -80,18 +80,11 @@ defmodule Concord.Engine.Mirror.Replica do
   end
 
   @doc false
-  def install_checkpoint(state, payload, new_lineage) do
-    with :ok <- Journal.validate_install(state.journal, payload, new_lineage),
-         {:ok, machine} <- Projection.restore(state.config, payload),
-         true <-
-           machine.revision >= state.machine.revision and
-             machine.compact_revision >= state.machine.compact_revision,
-         {:ok, journal} <-
-           Journal.install(
-             state.journal,
-             Map.update!(payload, :state_machine, &Projection.wire/1),
-             new_lineage
-           ) do
+  def install_checkpoint(state, offer) do
+    share = Checkpoint.row_sharing(state.config)
+
+    with {:ok, journal, machine} <-
+           Journal.install(state.journal, offer, share, &restore_candidate(state, &1)) do
       machine = Retention.attach(machine)
       project(state.config, machine, :all)
       :ok = Dispatcher.reset(machine.revision)
@@ -108,6 +101,15 @@ defmodule Concord.Engine.Mirror.Replica do
            checkpoint_error: nil,
            checkpoint_after: nil
        }}
+    end
+  end
+
+  defp restore_candidate(state, payload) do
+    with {:ok, machine} <- Projection.restore(state.config, payload),
+         true <-
+           machine.revision >= state.machine.revision and
+             machine.compact_revision >= state.machine.compact_revision do
+      {:ok, machine}
     else
       false -> {:error, :mirror_revision_regression}
       error -> error

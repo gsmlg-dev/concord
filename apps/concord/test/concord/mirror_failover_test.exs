@@ -173,6 +173,8 @@ defmodule Concord.MirrorFailoverTest do
     end)
 
     assert_eventually(fn -> File.exists?(checkpoint) end)
+    # A queued probe cannot reuse the previously healthy route.
+    assert {:error, :timeout} = call(a, Concord.Engine.Mirror, :routing_status, [[timeout: 50]])
 
     replica = Concord.Engine.Mirror.Replica
     assert :ok = call(a, :sys, :suspend, [replica])
@@ -509,11 +511,13 @@ defmodule Concord.MirrorFailoverTest do
     a = boot(first, second, first, root, false, disk)
     assert %{revision: ^wal, catalog: %{backend: :disk, live_bytes: bytes}} = checkpoint_stats(a)
     assert bytes > 0
+    assert checkpoint_stats(a).interval_ms == 900_000
     assert {:error, :cluster_not_ready} = call(a, Concord, :put, ["unsafe", 1])
     b = boot(second, first, first, root, false, ordered)
     assert_state(a, :mirrored, first)
     assert_state(b, :mirrored, first)
     assert checkpoint_stats(b).catalog.backend == :ordered
+    assert checkpoint_stats(b).interval_ms == 60_000
     assert_compact_views(a)
     assert_compact_views(b)
     assert {:ok, "from WAL"} = call(a, Concord, :get, ["cas"])
@@ -552,6 +556,37 @@ defmodule Concord.MirrorFailoverTest do
     assert {:ok, "promoted"} = call(recovered, Concord, :get, ["cas"])
     assert {:ok, %{succeeded: false}} = cas(recovered, "stale", tail)
     assert {:ok, %{succeeded: true}} = cas(recovered, "final", promoted)
+  end
+
+  test "a disk replica still cuts on pressure and rejoins across multiple transfer batches",
+       %{tmp_dir: root} do
+    {first, second} = names()
+    opts = [checkpoint: true, catalog_backend: :disk, checkpoint_ops: 2]
+    explicit = Keyword.put(opts, :checkpoint_interval_ms, 123_456)
+    a = boot(first, second, first, root, true, opts)
+    b = boot(second, first, first, root, true, explicit)
+    assert_state(a, :mirrored, first)
+    assert_state(b, :mirrored, first)
+    assert checkpoint_stats(b).interval_ms == 123_456
+    checkpoint_and_wait(a)
+    crash(b)
+    assert_state(a, :degraded, first)
+    value = :crypto.strong_rand_bytes(3 * 1_048_576)
+    assert :ok = call(a, Concord, :put, ["pressure", value])
+    assert :ok = call(a, Concord, :put, ["tail", 1])
+
+    assert_eventually(fn ->
+      stats = checkpoint_stats(a)
+      stats.base_op_number == stats.committed and stats.checkpoint_bytes > 4 * 1_048_576
+    end)
+
+    b = boot(second, first, first, root, false, explicit)
+    assert_state(b, :mirrored, first)
+    assert checkpoint_stats(b).base_op_number == checkpoint_stats(a).base_op_number
+    crash(a)
+    assert_state(b, :degraded, second)
+    assert {:ok, ^value} = call(b, Concord, :get, ["pressure"])
+    assert {:ok, 1} = call(b, Concord, :get, ["tail"])
   end
 
   @tag :cold_prepare
@@ -740,6 +775,7 @@ defmodule Concord.MirrorFailoverTest do
           :checkpoint,
           :command_version,
           :checkpoint_ops,
+          :checkpoint_interval_ms,
           :retain_revisions,
           :catalog_backend,
           :materialized_views

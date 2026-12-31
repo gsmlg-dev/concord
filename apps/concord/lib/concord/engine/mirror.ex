@@ -185,7 +185,7 @@ defmodule Concord.Engine.Mirror do
     end
 
     {backend, views} = catalog_options!(opts)
-    options = checkpoint_options!(opts)
+    options = checkpoint_options!(opts, backend)
 
     Map.merge(options, %{
       local: local,
@@ -222,12 +222,12 @@ defmodule Concord.Engine.Mirror do
     {backend, views}
   end
 
-  defp checkpoint_options!(opts) do
+  defp checkpoint_options!(opts, backend) do
     defaults = %{
       checkpoint: false,
       checkpoint_ops: 4096,
       checkpoint_bytes: 16 * 1_048_576,
-      checkpoint_interval_ms: 60_000,
+      checkpoint_interval_ms: if(backend == :disk, do: 900_000, else: 60_000),
       checkpoint_max_bytes: 512 * 1_048_576,
       wal_hard_bytes: 32 * 1_048_576,
       journal_max_bytes: 32 * 1_048_576,
